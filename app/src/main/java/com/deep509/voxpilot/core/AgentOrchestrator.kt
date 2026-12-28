@@ -188,6 +188,17 @@ class AgentOrchestrator(
                 )
             }
 
+            val activeSvc = VoxAccessibilityService.instance
+            if (activeSvc != null && activeSvc.isCurrentScreenProtected()) {
+                finishWithAgentMessage(
+                    SensitiveAppGuard.BLOCKED_MESSAGE,
+                    isError = false,
+                    badge = "Privacy",
+                    speakText = "Privacy Guard paused control for your safety."
+                )
+                return
+            }
+
             val screenSummary = withContext(ioDispatcher) { captureCompactScreen() }
             val planResult = geminiClient.planNextAction(
                 apiKey = settings.apiKey,
