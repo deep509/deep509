@@ -97,7 +97,44 @@ class OfflineIntentRouterTest {
     @Test
     fun multiStepCommandsFallThroughToGemini() {
         assertNull(OfflineIntentRouter.parse("Open YouTube and then search for Android Compose"))
+        assertNull(OfflineIntentRouter.parse("Open YouTube and search for Kotlin tutorials"))
         assertNull(OfflineIntentRouter.parse("What's on my screen right now?"))
         assertNull(OfflineIntentRouter.parse("Find me the cheapest flight to Delhi"))
+    }
+
+    @Test
+    fun handlesSearchForAndCaseInsensitivePrefixes() {
+        val search = OfflineIntentRouter.parse("search for cats")
+        assertEquals(ActionType.WEB_SEARCH, search?.type)
+        assertEquals("cats", search?.text)
+
+        val typed = OfflineIntentRouter.parse("Hey Vox type Hello World")
+        assertEquals(ActionType.TYPE_TEXT, typed?.type)
+        assertEquals("Hello World", typed?.text)
+
+        val wa = OfflineIntentRouter.parse("Please WhatsApp Mom saying I am home")
+        assertEquals(ActionType.SEND_WHATSAPP, wa?.type)
+        assertEquals("Mom", wa?.target)
+        assertEquals("I am home", wa?.message)
+
+        val sms = OfflineIntentRouter.parse("VoxPilot text Alex saying turn off bluetooth")
+        assertEquals(ActionType.SEND_SMS, sms?.type)
+        assertEquals("Alex", sms?.target)
+        assertEquals("turn off bluetooth", sms?.message)
+    }
+
+    @Test
+    fun doesNotHijackAppsOrSearchWithSettingsOrVolumeKeywords() {
+        val wifiApp = OfflineIntentRouter.parse("open wifi analyzer")
+        assertEquals(ActionType.OPEN_APP, wifiApp?.type)
+        assertEquals("wifi analyzer", wifiApp?.appName)
+
+        val wifiSettings = OfflineIntentRouter.parse("open wifi settings")
+        assertEquals(ActionType.OPEN_SETTINGS_PANEL, wifiSettings?.type)
+        assertEquals("wifi", wifiSettings?.target)
+
+        val louderSearch = OfflineIntentRouter.parse("search louder music")
+        assertEquals(ActionType.WEB_SEARCH, louderSearch?.type)
+        assertEquals("louder music", louderSearch?.text)
     }
 }

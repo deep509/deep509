@@ -125,15 +125,19 @@ fun SettingsScreen(
                 OutlinedButton(
                     onClick = {
                         val keyToTest = apiKeyDraft.trim()
-                        onUpdateSettings { it.copy(apiKey = keyToTest) }
                         testing = true
                         testStatus = null
                         scope.launch {
                             val res = geminiClient.testConnection(keyToTest, settings.model)
                             testing = false
-                            testStatus = res.fold(
-                                onSuccess = { true to "OK: $it" },
-                                onFailure = { false to (it.message ?: "Connection failed") }
+                            res.fold(
+                                onSuccess = {
+                                    onUpdateSettings { s -> s.copy(apiKey = keyToTest) }
+                                    testStatus = true to "OK: $it (saved)"
+                                },
+                                onFailure = {
+                                    testStatus = false to (it.message ?: "Connection failed")
+                                }
                             )
                         }
                     },
@@ -215,14 +219,20 @@ fun SettingsScreen(
                 onChange = { v -> onUpdateSettings { it.copy(confirmRiskyActions = v) } }
             )
             Spacer(Modifier.height(10.dp))
+            var maxStepsDraft by remember(settings.maxAgentSteps) {
+                mutableStateOf(settings.maxAgentSteps.toFloat())
+            }
             Text(
-                "Max autonomous screen steps: ${settings.maxAgentSteps}",
+                "Max autonomous screen steps: ${maxStepsDraft.roundToInt()}",
                 style = MaterialTheme.typography.bodyMedium,
                 fontSize = 13.sp
             )
             Slider(
-                value = settings.maxAgentSteps.toFloat(),
-                onValueChange = { v -> onUpdateSettings { it.copy(maxAgentSteps = v.roundToInt()) } },
+                value = maxStepsDraft,
+                onValueChange = { v -> maxStepsDraft = v },
+                onValueChangeFinished = {
+                    onUpdateSettings { it.copy(maxAgentSteps = maxStepsDraft.roundToInt()) }
+                },
                 valueRange = 2f..15f,
                 steps = 12,
                 colors = SliderDefaults.colors(thumbColor = VoxColors.Cyan, activeTrackColor = VoxColors.Cyan)

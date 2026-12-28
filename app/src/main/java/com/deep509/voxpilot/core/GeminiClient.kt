@@ -85,7 +85,7 @@ class GeminiClient(
                 put("store", false)
                 put("input", "Reply with exactly: VoxPilot connected.")
                 put("generation_config", JSONObject().apply {
-                    put("max_output_tokens", 32)
+                    put("max_output_tokens", 256)
                     put("temperature", 0.0)
                 })
             }
@@ -101,7 +101,14 @@ class GeminiClient(
                 if (!response.isSuccessful) {
                     throw IllegalStateException("HTTP ${response.code}: ${extractErrorMessage(raw, response.code)}")
                 }
-                extractOutputText(raw)?.trim().orEmpty().ifBlank { "Connected!" }
+                val text = extractOutputText(raw)?.trim().orEmpty()
+                if (text.isBlank()) {
+                    val status = runCatching { JSONObject(raw).optString("status") }.getOrDefault("")
+                    if (status == "incomplete") {
+                        throw IllegalStateException("Model returned incomplete output with no text. Retry or pick another model.")
+                    }
+                }
+                text.ifBlank { "Connected!" }
             }
         }
     }
