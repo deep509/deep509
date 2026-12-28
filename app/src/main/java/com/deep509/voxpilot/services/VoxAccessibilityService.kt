@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.deep509.voxpilot.core.ScreenNodeSnapshot
 import com.deep509.voxpilot.core.ScreenTreeFormatter
+import com.deep509.voxpilot.core.SensitiveAppGuard
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,8 @@ import java.util.concurrent.TimeUnit
 /**
  * System-wide Accessibility Agent Service that lets VoxPilot inspect the
  * currently visible screen and tap, type, scroll, or navigate inside ANY app.
+ * Enforces [SensitiveAppGuard] so banking, UPI, wallet, password, and 2FA apps
+ * are never read, tapped, typed into, or captured.
  */
 class VoxAccessibilityService : AccessibilityService() {
 
@@ -42,6 +45,9 @@ class VoxAccessibilityService : AccessibilityService() {
         val pkg = event?.packageName?.toString()
         if (!pkg.isNullOrBlank() && pkg != packageName) {
             _activePackage.value = pkg
+            if (SensitiveAppGuard.isSensitivePackage(pkg)) {
+                clearCachedRefs()
+            }
         }
     }
 
@@ -59,11 +65,31 @@ class VoxAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Returns true when the currently visible window belongs to a protected
+     * banking, payment/UPI, wallet, password-manager, or 2FA app.
+     */
+    fun isCurrentScreenProtected(): Boolean {
+        val root = rootInActiveWindow
+        val pkg = try {
+            root?.packageName?.toString().orEmpty().ifBlank { _activePackage.value }
+        } finally {
+            recycleIfLegacy(root)
+        }
+        return SensitiveAppGuard.isSensitivePackage(pkg)
+    }
+
+    /**
      * Captures a compact indexed list of visible interactive/meaningful UI nodes.
+     * Refuses to inspect protected banking/payment/security apps and skips password fields.
      */
     fun captureScreen(): Pair<String, List<ScreenNodeSnapshot>> {
         val root = rootInActiveWindow ?: return Pair(_activePackage.value, emptyList())
         val pkg = root.packageName?.toString().orEmpty().ifBlank { _activePackage.value }
+        if (SensitiveAppGuard.isSensitivePackage(pkg)) {
+            recycleIfLegacy(root)
+            clearCachedRefs()
+            return Pair(pkg, emptyList())
+        }
         val snapshots = ArrayList<ScreenNodeSnapshot>(80)
         val refs = HashMap<Int, AccessibilityNodeInfo>(80)
         val rect = Rect()
@@ -72,11 +98,15 @@ class VoxAccessibilityService : AccessibilityService() {
             if (node == null) return
             try {
                 if (depth > 28 || snapshots.size >= 90 || !node.isVisibleToUser) return
+                // Never inspect or expose password inputs (or cache refs to them)
+                if (node.isPassword) return
 
                 node.getBoundsInScreen(rect)
                 val validSize = rect.width() > 6 && rect.height() > 6
-                val text = node.text?.toString()?.trim().orEmpty()
-                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val rawText = node.text?.toString()?.trim().orEmpty()
+                val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+                val text = SensitiveAppGuard.redactSensitiveText(rawText)
+                val desc = SensitiveAppGuard.redactSensitiveText(rawDesc)
                 val id = node.viewIdResourceName?.trim().orEmpty()
                 val isInteresting = validSize && (
                     node.isClickable ||
@@ -126,12 +156,18 @@ class VoxAccessibilityService : AccessibilityService() {
     }
 
     fun clickNodeByIndex(index: Int): Boolean {
+        if (isCurrentScreenProtected()) {
+            clearCachedRefs()
+            return false
+        }
         val (nodeCopy, snap) = synchronized(snapshotLock) {
             val copy = lastNodeRefs[index]?.let { runCatching { obtainCopy(it) }.getOrNull() }
             copy to lastNodes.firstOrNull { it.index == index }
         }
         try {
-            if (nodeCopy != null && runCatching { tryClickNodeOrParent(nodeCopy) }.getOrDefault(false)) {
+            if (nodeCopy != null && !nodeCopy.isPassword &&
+                runCatching { tryClickNodeOrParent(nodeCopy) }.getOrDefault(false)
+            ) {
                 return true
             }
         } finally {
@@ -148,6 +184,10 @@ class VoxAccessibilityService : AccessibilityService() {
     }
 
     fun typeText(text: String, targetIndex: Int? = null): Boolean {
+        if (isCurrentScreenProtected()) {
+            clearCachedRefs()
+            return false
+        }
         val root = rootInActiveWindow ?: return false
         var cachedCopy: AccessibilityNodeInfo? = null
         var editable: AccessibilityNodeInfo? = null
@@ -168,7 +208,7 @@ class VoxAccessibilityService : AccessibilityService() {
                 editableIsCopy = (editable === root)
             }
 
-            if (editable != null) {
+            if (editable != null && !editable.isPassword) {
                 editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 editable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 val args = Bundle().apply {
@@ -193,10 +233,15 @@ class VoxAccessibilityService : AccessibilityService() {
     }
 
     fun pressEnter(): Boolean {
+        if (isCurrentScreenProtected()) {
+            clearCachedRefs()
+            return false
+        }
         val root = rootInActiveWindow ?: return false
         var focused: AccessibilityNodeInfo? = null
         return try {
             focused = findFocusedOrFirstEditable(root) ?: return false
+            if (focused.isPassword) return false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
             } else {
@@ -209,6 +254,10 @@ class VoxAccessibilityService : AccessibilityService() {
     }
 
     fun scroll(direction: String): Boolean {
+        if (isCurrentScreenProtected()) {
+            clearCachedRefs()
+            return false
+        }
         val dir = direction.lowercase().trim()
         val root = rootInActiveWindow
         var scrollable: AccessibilityNodeInfo? = null
@@ -238,12 +287,20 @@ class VoxAccessibilityService : AccessibilityService() {
     }
 
     fun tapCoordinates(x: Float, y: Float): Boolean {
+        if (isCurrentScreenProtected()) {
+            clearCachedRefs()
+            return false
+        }
         val path = Path().apply { moveTo(x.coerceAtLeast(1f), y.coerceAtLeast(1f)) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 65L)
         return dispatchGestureSync(GestureDescription.Builder().addStroke(stroke).build())
     }
 
     fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 320L): Boolean {
+        if (isCurrentScreenProtected()) {
+            clearCachedRefs()
+            return false
+        }
         val path = Path().apply {
             moveTo(x1.coerceAtLeast(1f), y1.coerceAtLeast(1f))
             lineTo(x2.coerceAtLeast(1f), y2.coerceAtLeast(1f))
@@ -268,6 +325,10 @@ class VoxAccessibilityService : AccessibilityService() {
     }
 
     fun takeScreenshotAction(): Boolean {
+        if (isCurrentScreenProtected()) {
+            clearCachedRefs()
+            return false
+        }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
         } else {
@@ -320,7 +381,7 @@ class VoxAccessibilityService : AccessibilityService() {
 
     private fun findFocusedOrFirstEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { focused ->
-            if (focused.isEditable && focused.isVisibleToUser) return focused
+            if (focused.isEditable && focused.isVisibleToUser && !focused.isPassword) return focused
             recycleIfLegacy(focused)
         }
         val queue = ArrayDeque<AccessibilityNodeInfo>()
@@ -330,7 +391,7 @@ class VoxAccessibilityService : AccessibilityService() {
             while (queue.isNotEmpty() && visited < 220) {
                 val n = queue.removeFirst()
                 visited++
-                if (n.isEditable && n.isVisibleToUser) return n
+                if (n.isEditable && n.isVisibleToUser && !n.isPassword) return n
                 for (i in 0 until n.childCount) {
                     n.getChild(i)?.let(queue::addLast)
                 }
@@ -346,10 +407,10 @@ class VoxAccessibilityService : AccessibilityService() {
     }
 
     private fun findEditableSelfOrChild(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isEditable && node.isVisibleToUser) return node
+        if (node.isEditable && node.isVisibleToUser && !node.isPassword) return node
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            if (child.isEditable && child.isVisibleToUser) return child
+            if (child.isEditable && child.isVisibleToUser && !child.isPassword) return child
             recycleIfLegacy(child)
         }
         return null

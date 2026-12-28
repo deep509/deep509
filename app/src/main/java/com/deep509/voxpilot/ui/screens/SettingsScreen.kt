@@ -218,6 +218,12 @@ fun SettingsScreen(
                 checked = settings.confirmRiskyActions,
                 onChange = { v -> onUpdateSettings { it.copy(confirmRiskyActions = v) } }
             )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Privacy Guard: Always On — blocks screen reading, taps, typing, and screenshots inside banking, UPI, wallet, password, and 2FA apps, and redacts OTPs/card numbers.",
+                style = MaterialTheme.typography.bodySmall,
+                color = VoxColors.Emerald
+            )
             Spacer(Modifier.height(10.dp))
             var maxStepsDraft by remember(settings.maxAgentSteps) {
                 mutableStateOf(settings.maxAgentSteps.toFloat())

@@ -49,7 +49,7 @@ class DeviceController(
                 ActionType.DND_TOGGLE -> setDnd(action.valueBool ?: true)
                 ActionType.OPEN_SETTINGS_PANEL -> openSettingsPanel(action.target.ifBlank { action.appName })
                 ActionType.BATTERY_STATUS -> getBatteryStatus()
-                ActionType.TAKE_SCREENSHOT -> runA11y("Took a screenshot", "Screenshot requires Accessibility Service.") {
+                ActionType.TAKE_SCREENSHOT -> runProtectedA11y("Took a screenshot", "Screenshot requires Accessibility Service.") {
                     it.takeScreenshotAction()
                 }
                 ActionType.LOCK_SCREEN -> runA11y("Locked the screen", "Lock screen requires Accessibility Service.") {
@@ -68,7 +68,7 @@ class DeviceController(
                 ActionType.TAP_COORDS -> tapCoords(action.x, action.y)
                 ActionType.TYPE_TEXT -> typeText(action.text, action.nodeIndex)
                 ActionType.SCROLL -> scroll(action.direction.ifBlank { "down" })
-                ActionType.PRESS_ENTER -> runA11y("Pressed enter") { it.pressEnter() }
+                ActionType.PRESS_ENTER -> runProtectedA11y("Pressed enter") { it.pressEnter() }
 
                 ActionType.CALL_CONTACT -> callContact(action.target)
                 ActionType.SEND_SMS -> sendSms(action.target, action.message.ifBlank { action.text })
@@ -275,6 +275,7 @@ class DeviceController(
     private fun clickNode(index: Int?): ActionResult {
         val svc = VoxAccessibilityService.instance
             ?: return ActionResult(false, "Accessibility Service is not enabled.")
+        if (svc.isCurrentScreenProtected()) return privacyBlockedResult()
         if (index == null) return ActionResult(false, "Missing screen element index.")
         val ok = svc.clickNodeByIndex(index)
         return ActionResult(
@@ -288,6 +289,7 @@ class DeviceController(
     private fun clickText(label: String): ActionResult {
         val svc = VoxAccessibilityService.instance
             ?: return ActionResult(false, "Accessibility Service is not enabled.")
+        if (svc.isCurrentScreenProtected()) return privacyBlockedResult()
         val matched = svc.clickNodeByText(label)
         return if (matched != null) {
             ActionResult(true, "Tapped \"$matched\"", "Tapped $matched.", shouldContinueAgentLoop = true)
@@ -299,6 +301,7 @@ class DeviceController(
     private fun tapCoords(x: Int?, y: Int?): ActionResult {
         val svc = VoxAccessibilityService.instance
             ?: return ActionResult(false, "Accessibility Service is not enabled.")
+        if (svc.isCurrentScreenProtected()) return privacyBlockedResult()
         if (x == null || y == null) return ActionResult(false, "Missing tap coordinates.")
         val ok = svc.tapCoordinates(x.toFloat(), y.toFloat())
         return ActionResult(ok, if (ok) "Tapped ($x, $y)" else "Tap failed", "", shouldContinueAgentLoop = ok)
@@ -307,23 +310,33 @@ class DeviceController(
     private fun typeText(text: String, nodeIndex: Int?): ActionResult {
         val svc = VoxAccessibilityService.instance
             ?: return ActionResult(false, "Accessibility Service is not enabled.")
+        if (svc.isCurrentScreenProtected()) return privacyBlockedResult()
         val ok = svc.typeText(text, nodeIndex)
         return if (ok) {
             ActionResult(true, "Typed \"$text\"", "Typed it.", shouldContinueAgentLoop = true)
         } else {
-            ActionResult(false, "No editable text field found on screen.", "I couldn't find a text box to type into.")
+            ActionResult(false, "No editable non-password text field found on screen.", "I couldn't find a safe text box to type into.")
         }
     }
 
     private fun scroll(direction: String): ActionResult {
         val svc = VoxAccessibilityService.instance
             ?: return ActionResult(false, "Accessibility Service is not enabled.")
+        if (svc.isCurrentScreenProtected()) return privacyBlockedResult()
         val ok = svc.scroll(direction)
         return ActionResult(
             ok,
             if (ok) "Scrolled $direction" else "Could not scroll $direction",
             if (ok) "Scrolled $direction." else "Couldn't scroll.",
             shouldContinueAgentLoop = ok
+        )
+    }
+
+    private fun privacyBlockedResult(): ActionResult {
+        return ActionResult(
+            ok = false,
+            summary = SensitiveAppGuard.BLOCKED_MESSAGE,
+            speakable = "Privacy Guard paused control for your safety."
         )
     }
 
@@ -556,6 +569,23 @@ class DeviceController(
     ): ActionResult {
         val svc = VoxAccessibilityService.instance
             ?: return ActionResult(false, missingMsg, missingMsg)
+        val ok = block(svc)
+        return ActionResult(
+            ok = ok,
+            summary = if (ok) successMsg else "Action couldn't be performed on this screen.",
+            speakable = if (ok) successMsg else "I couldn't do that right now.",
+            shouldContinueAgentLoop = ok
+        )
+    }
+
+    private fun runProtectedA11y(
+        successMsg: String,
+        missingMsg: String = "Enable VoxPilot Accessibility Service in Permissions first.",
+        block: (VoxAccessibilityService) -> Boolean
+    ): ActionResult {
+        val svc = VoxAccessibilityService.instance
+            ?: return ActionResult(false, missingMsg, missingMsg)
+        if (svc.isCurrentScreenProtected()) return privacyBlockedResult()
         val ok = block(svc)
         return ActionResult(
             ok = ok,
