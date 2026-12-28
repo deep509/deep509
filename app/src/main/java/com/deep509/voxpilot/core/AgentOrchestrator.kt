@@ -3,6 +3,7 @@ package com.deep509.voxpilot.core
 import com.deep509.voxpilot.services.FloatingBubbleService
 import com.deep509.voxpilot.services.VoiceEngine
 import com.deep509.voxpilot.services.VoxAccessibilityService
+import com.deep509.voxpilot.services.WakeWordService
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +53,11 @@ class AgentOrchestrator(
         scope.launch {
             FloatingBubbleService.isRunning.collect { running ->
                 _uiState.update { it.copy(isBubbleRunning = running) }
+            }
+        }
+        scope.launch {
+            WakeWordService.isRunning.collect { running ->
+                _uiState.update { it.copy(isWakeWordRunning = running) }
             }
         }
         scope.launch {
@@ -186,6 +192,17 @@ class AgentOrchestrator(
                     maxSteps = settings.maxAgentSteps,
                     statusBanner = "AI planning step ${step + 1}/${settings.maxAgentSteps}..."
                 )
+            }
+
+            val activeSvc = VoxAccessibilityService.instance
+            if (activeSvc != null && activeSvc.isCurrentScreenProtected()) {
+                finishWithAgentMessage(
+                    SensitiveAppGuard.BLOCKED_MESSAGE,
+                    isError = false,
+                    badge = "Privacy",
+                    speakText = "Privacy Guard paused control for your safety."
+                )
+                return
             }
 
             val screenSummary = withContext(ioDispatcher) { captureCompactScreen() }

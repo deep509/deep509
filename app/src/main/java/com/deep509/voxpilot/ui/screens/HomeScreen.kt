@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BubbleChart
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Warning
@@ -87,6 +88,7 @@ fun HomeScreen(
     onStopClick: () -> Unit,
     onSubmitText: (String) -> Unit,
     onToggleBubble: () -> Unit,
+    onToggleWakeWord: () -> Unit = {},
     onConfirmAction: () -> Unit,
     onCancelAction: () -> Unit,
     onClearHistory: () -> Unit,
@@ -115,7 +117,7 @@ fun HomeScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "VoxPilot",
                     style = MaterialTheme.typography.headlineSmall
@@ -130,43 +132,79 @@ fun HomeScreen(
                     color = if (settings.apiKey.isNotBlank()) VoxColors.Cyan else VoxColors.TextSecondary
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = if (state.isBubbleRunning) VoxColors.Cyan.copy(alpha = 0.18f) else VoxColors.SurfaceElevated,
-                    border = BorderStroke(
-                        1.dp,
-                        if (state.isBubbleRunning) VoxColors.Cyan else VoxColors.Hairline
-                    ),
-                    modifier = Modifier.clickable(onClick = onToggleBubble)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.BubbleChart,
-                            contentDescription = null,
-                            tint = if (state.isBubbleRunning) VoxColors.Cyan else VoxColors.TextSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = if (state.isBubbleRunning) "Bubble ON" else "Bubble",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (state.isBubbleRunning) VoxColors.Cyan else VoxColors.TextSecondary
-                        )
-                    }
+            if (state.messages.isNotEmpty()) {
+                IconButton(onClick = onClearHistory) {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
+                        contentDescription = "Clear history",
+                        tint = VoxColors.TextMuted
+                    )
                 }
-                if (state.messages.isNotEmpty()) {
-                    IconButton(onClick = onClearHistory) {
-                        Icon(
-                            Icons.Rounded.DeleteOutline,
-                            contentDescription = "Clear history",
-                            tint = VoxColors.TextMuted
-                        )
-                    }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Quick-access trigger toggles: Floating Bubble & Hands-Free Wake Word
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (state.isBubbleRunning) VoxColors.Cyan.copy(alpha = 0.18f) else VoxColors.SurfaceElevated,
+                border = BorderStroke(
+                    1.dp,
+                    if (state.isBubbleRunning) VoxColors.Cyan else VoxColors.Hairline
+                ),
+                modifier = Modifier.clickable(onClick = onToggleBubble)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BubbleChart,
+                        contentDescription = null,
+                        tint = if (state.isBubbleRunning) VoxColors.Cyan else VoxColors.TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (state.isBubbleRunning) "Bubble ON" else "Bubble",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (state.isBubbleRunning) VoxColors.Cyan else VoxColors.TextSecondary
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (state.isWakeWordRunning) VoxColors.Emerald.copy(alpha = 0.18f) else VoxColors.SurfaceElevated,
+                border = BorderStroke(
+                    1.dp,
+                    if (state.isWakeWordRunning) VoxColors.Emerald else VoxColors.Hairline
+                ),
+                modifier = Modifier.clickable(onClick = onToggleWakeWord)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Hearing,
+                        contentDescription = null,
+                        tint = if (state.isWakeWordRunning) VoxColors.Emerald else VoxColors.TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (state.isWakeWordRunning) "Hey Vox ON" else "Hey Vox",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (state.isWakeWordRunning) VoxColors.Emerald else VoxColors.TextSecondary
+                    )
                 }
             }
         }

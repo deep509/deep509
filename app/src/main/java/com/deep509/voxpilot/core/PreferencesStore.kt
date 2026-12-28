@@ -16,12 +16,16 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Persists VoxPilot settings and encrypts the Gemini API key using
- * Android Keystore AES-256-GCM (no deprecated security-crypto dependency).
+ * Android Keystore AES-256-GCM. Never persists API keys in plaintext.
  */
 class PreferencesStore(context: Context) {
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    @Volatile
+    var lastKeyEncryptionFailed: Boolean = false
+        private set
 
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<VoxSettings> = _settings.asStateFlow()
@@ -31,7 +35,23 @@ class PreferencesStore(context: Context) {
         val apiKey = if (!encryptedKey.isNullOrBlank()) {
             decrypt(encryptedKey).orEmpty()
         } else {
-            prefs.getString(KEY_API_KEY_LEGACY, "").orEmpty()
+            val legacy = prefs.getString(KEY_API_KEY_LEGACY, "").orEmpty().trim()
+            if (legacy.isNotBlank()) {
+                // One-time migration: re-encrypt legacy key into Keystore and purge plaintext
+                val enc = encrypt(legacy)
+                val editor = prefs.edit().remove(KEY_API_KEY_LEGACY)
+                if (enc != null) {
+                    editor.putString(KEY_API_KEY_ENC, enc)
+                }
+                editor.apply()
+                if (enc != null) legacy else ""
+            } else {
+                ""
+            }
+        }
+        // Always ensure no leftover plaintext key remains
+        if (prefs.contains(KEY_API_KEY_LEGACY)) {
+            prefs.edit().remove(KEY_API_KEY_LEGACY).apply()
         }
         val modeName = prefs.getString(KEY_MODE, AgentMode.HYBRID.name) ?: AgentMode.HYBRID.name
         val mode = runCatching { AgentMode.valueOf(modeName) }.getOrDefault(AgentMode.HYBRID)
@@ -56,16 +76,20 @@ class PreferencesStore(context: Context) {
         val editor = prefs.edit()
         val trimmedKey = value.apiKey.trim()
         val previousKey = _settings.value.apiKey.trim()
-        if (trimmedKey != previousKey || (!prefs.contains(KEY_API_KEY_ENC) && !prefs.contains(KEY_API_KEY_LEGACY) && trimmedKey.isNotBlank())) {
+        editor.remove(KEY_API_KEY_LEGACY)
+        if (trimmedKey != previousKey || (!prefs.contains(KEY_API_KEY_ENC) && trimmedKey.isNotBlank())) {
             if (trimmedKey.isBlank()) {
-                editor.remove(KEY_API_KEY_ENC).remove(KEY_API_KEY_LEGACY)
+                editor.remove(KEY_API_KEY_ENC)
+                lastKeyEncryptionFailed = false
             } else {
                 val enc = encrypt(trimmedKey)
                 if (enc != null) {
-                    editor.putString(KEY_API_KEY_ENC, enc).remove(KEY_API_KEY_LEGACY)
+                    editor.putString(KEY_API_KEY_ENC, enc)
+                    lastKeyEncryptionFailed = false
                 } else {
-                    // Rare fallback if Keystore is unavailable on custom ROM
-                    editor.putString(KEY_API_KEY_LEGACY, trimmedKey)
+                    // Refuse to persist plaintext API key on disk; keep in-memory only for session
+                    editor.remove(KEY_API_KEY_ENC)
+                    lastKeyEncryptionFailed = true
                 }
             }
         }
