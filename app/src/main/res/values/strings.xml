@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">VoxPilot</string>
+    <string name="accessibility_service_label">VoxPilot Voice Agent</string>
+    <string name="accessibility_service_description">Lets VoxPilot read the active screen and perform taps, typing, scrolling, and system navigation when you issue a voice command. Only active when you trigger a command.</string>
+    <string name="bubble_channel_name">VoxPilot Floating Bubble</string>
+    <string name="bubble_channel_desc">Keeps the draggable voice command bubble available over other apps.</string>
+    <string name="bubble_notif_title">VoxPilot is ready</string>
+    <string name="bubble_notif_text">Tap the floating mic bubble over any app to give a voice command.</string>
+</resources>
