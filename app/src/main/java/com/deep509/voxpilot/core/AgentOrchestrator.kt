@@ -3,6 +3,7 @@ package com.deep509.voxpilot.core
 import com.deep509.voxpilot.services.FloatingBubbleService
 import com.deep509.voxpilot.services.VoiceEngine
 import com.deep509.voxpilot.services.VoxAccessibilityService
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
@@ -26,7 +28,8 @@ class AgentOrchestrator(
     private val appCatalog: AppCatalog,
     private val deviceController: DeviceController,
     private val geminiClient: GeminiClient,
-    private val voiceEngine: VoiceEngine
+    private val voiceEngine: VoiceEngine,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val msgIdGen = AtomicLong(1L)
@@ -57,11 +60,19 @@ class AgentOrchestrator(
                 _uiState.update { it.copy(maxSteps = settings.maxAgentSteps) }
             }
         }
-        refreshApps()
+        scope.launch {
+            refreshAppsAsync()
+        }
     }
 
     fun refreshApps(): List<InstalledApp> {
         val apps = appCatalog.refresh()
+        _uiState.update { it.copy(installedAppCount = apps.size) }
+        return apps
+    }
+
+    private suspend fun refreshAppsAsync(): List<InstalledApp> {
+        val apps = withContext(ioDispatcher) { appCatalog.refresh() }
         _uiState.update { it.copy(installedAppCount = apps.size) }
         return apps
     }
@@ -74,7 +85,8 @@ class AgentOrchestrator(
                 phase = AgentPhase.LISTENING,
                 liveTranscript = "",
                 statusBanner = "Listening... speak your command",
-                activeStepText = ""
+                activeStepText = "",
+                pendingConfirmation = null
             )
         }
         voiceEngine.startListening(
@@ -125,7 +137,8 @@ class AgentOrchestrator(
                     statusBanner = "Understanding command...",
                     liveTranscript = command,
                     currentStep = 0,
-                    maxSteps = settings.maxAgentSteps
+                    maxSteps = settings.maxAgentSteps,
+                    pendingConfirmation = null
                 )
             }
 
@@ -156,11 +169,16 @@ class AgentOrchestrator(
         }
     }
 
-    private suspend fun runGeminiAgentLoop(goal: String, settings: VoxSettings) {
-        val history = mutableListOf<String>()
-        val installedSummary = appCatalog.getCompactSummary(limit = 75)
+    private suspend fun runGeminiAgentLoop(
+        goal: String,
+        settings: VoxSettings,
+        initialHistory: List<String> = emptyList(),
+        startStep: Int = 0
+    ) {
+        val history = initialHistory.toMutableList()
+        val installedSummary = withContext(ioDispatcher) { appCatalog.getCompactSummary(limit = 75) }
 
-        for (step in 0 until settings.maxAgentSteps) {
+        for (step in startStep until settings.maxAgentSteps) {
             _uiState.update {
                 it.copy(
                     phase = AgentPhase.THINKING,
@@ -170,7 +188,7 @@ class AgentOrchestrator(
                 )
             }
 
-            val screenSummary = captureCompactScreen()
+            val screenSummary = withContext(ioDispatcher) { captureCompactScreen() }
             val planResult = geminiClient.planNextAction(
                 apiKey = settings.apiKey,
                 model = settings.model,
@@ -206,7 +224,9 @@ class AgentOrchestrator(
                     id = UUID.randomUUID().toString(),
                     prompt = prompt,
                     action = action,
-                    followUpGoal = goal
+                    followUpGoal = goal,
+                    historyLog = history.toList(),
+                    nextStepIndex = step + 1
                 )
                 _uiState.update {
                     it.copy(
@@ -230,7 +250,7 @@ class AgentOrchestrator(
             }
             appendMessage(MessageSender.STEP, stepLabel, badge = "Step ${step + 1}")
 
-            val execResult = deviceController.execute(action)
+            val execResult = withContext(ioDispatcher) { deviceController.execute(action) }
             history.add("$stepLabel -> ${if (execResult.ok) "OK" else "FAIL"}: ${execResult.summary}")
 
             if (!execResult.ok) {
@@ -250,7 +270,7 @@ class AgentOrchestrator(
         finishWithAgentMessage("Reached max steps (${settings.maxAgentSteps}). Please check the screen and continue if needed.", isError = false)
     }
 
-    private fun handleSingleAction(action: AgentAction, badge: String) {
+    private suspend fun handleSingleAction(action: AgentAction, badge: String) {
         val settings = preferencesStore.settings.value
         if (shouldConfirm(action, settings)) {
             val prompt = action.confirmationPrompt.ifBlank {
@@ -276,15 +296,44 @@ class AgentOrchestrator(
         _uiState.update {
             it.copy(phase = AgentPhase.ACTING, statusBanner = describeAction(action), activeStepText = describeAction(action))
         }
-        val result = deviceController.execute(action)
+        val result = withContext(ioDispatcher) { deviceController.execute(action) }
         finishWithAgentMessage(result.summary, isError = !result.ok, badge = badge, speakText = result.speakable)
     }
 
     fun confirmPendingAction() {
         val pending = _uiState.value.pendingConfirmation ?: return
-        _uiState.update { it.copy(pendingConfirmation = null, phase = AgentPhase.ACTING) }
-        val result = deviceController.execute(pending.action)
-        finishWithAgentMessage(result.summary, isError = !result.ok, badge = "Confirmed", speakText = result.speakable)
+        _uiState.update {
+            it.copy(
+                pendingConfirmation = null,
+                phase = AgentPhase.ACTING,
+                activeStepText = describeAction(pending.action),
+                statusBanner = describeAction(pending.action)
+            )
+        }
+        val settings = preferencesStore.settings.value
+        activeJob = scope.launch {
+            val result = withContext(ioDispatcher) { deviceController.execute(pending.action) }
+            val followUp = pending.followUpGoal
+            if (result.ok &&
+                !followUp.isNullOrBlank() &&
+                result.shouldContinueAgentLoop &&
+                settings.apiKey.isNotBlank() &&
+                settings.mode != AgentMode.OFFLINE_ONLY &&
+                pending.nextStepIndex < settings.maxAgentSteps
+            ) {
+                val updatedHistory = pending.historyLog + "${describeAction(pending.action)} -> OK: ${result.summary}"
+                appendMessage(MessageSender.STEP, result.summary, badge = "Confirmed")
+                delay(if (pending.action.type == ActionType.OPEN_APP || pending.action.type == ActionType.SEND_WHATSAPP) 1400L else 750L)
+                runGeminiAgentLoop(
+                    goal = followUp,
+                    settings = settings,
+                    initialHistory = updatedHistory,
+                    startStep = pending.nextStepIndex
+                )
+            } else {
+                finishWithAgentMessage(result.summary, isError = !result.ok, badge = "Confirmed", speakText = result.speakable)
+            }
+        }
     }
 
     fun cancelPendingAction() {

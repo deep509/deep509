@@ -68,50 +68,55 @@ class VoxAccessibilityService : AccessibilityService() {
         val refs = HashMap<Int, AccessibilityNodeInfo>(80)
         val rect = Rect()
 
-        fun traverse(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 28 || snapshots.size >= 90) return
-            if (!node.isVisibleToUser) return
+        fun traverse(node: AccessibilityNodeInfo?, depth: Int, shouldRecycle: Boolean) {
+            if (node == null) return
+            try {
+                if (depth > 28 || snapshots.size >= 90 || !node.isVisibleToUser) return
 
-            node.getBoundsInScreen(rect)
-            val validSize = rect.width() > 6 && rect.height() > 6
-            val text = node.text?.toString()?.trim().orEmpty()
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val id = node.viewIdResourceName?.trim().orEmpty()
-            val isInteresting = validSize && (
-                node.isClickable ||
-                    node.isEditable ||
-                    node.isScrollable ||
-                    node.isCheckable ||
-                    text.isNotBlank() ||
-                    desc.isNotBlank()
-                )
-
-            if (isInteresting) {
-                val idx = snapshots.size
-                snapshots.add(
-                    ScreenNodeSnapshot(
-                        index = idx,
-                        text = text,
-                        contentDesc = desc,
-                        resourceId = id,
-                        className = node.className?.toString().orEmpty(),
-                        clickable = node.isClickable,
-                        editable = node.isEditable,
-                        scrollable = node.isScrollable,
-                        checked = if (node.isCheckable) node.isChecked else null,
-                        centerX = rect.centerX(),
-                        centerY = rect.centerY()
+                node.getBoundsInScreen(rect)
+                val validSize = rect.width() > 6 && rect.height() > 6
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val id = node.viewIdResourceName?.trim().orEmpty()
+                val isInteresting = validSize && (
+                    node.isClickable ||
+                        node.isEditable ||
+                        node.isScrollable ||
+                        node.isCheckable ||
+                        text.isNotBlank() ||
+                        desc.isNotBlank()
                     )
-                )
-                refs[idx] = AccessibilityNodeInfo.obtain(node)
-            }
 
-            for (i in 0 until node.childCount) {
-                traverse(node.getChild(i), depth + 1)
+                if (isInteresting) {
+                    val idx = snapshots.size
+                    snapshots.add(
+                        ScreenNodeSnapshot(
+                            index = idx,
+                            text = text,
+                            contentDesc = desc,
+                            resourceId = id,
+                            className = node.className?.toString().orEmpty(),
+                            clickable = node.isClickable,
+                            editable = node.isEditable,
+                            scrollable = node.isScrollable,
+                            checked = if (node.isCheckable) node.isChecked else null,
+                            centerX = rect.centerX(),
+                            centerY = rect.centerY()
+                        )
+                    )
+                    refs[idx] = obtainCopy(node)
+                }
+
+                for (i in 0 until node.childCount) {
+                    if (snapshots.size >= 90) break
+                    traverse(node.getChild(i), depth + 1, shouldRecycle = true)
+                }
+            } finally {
+                if (shouldRecycle) recycleIfLegacy(node)
             }
         }
 
-        traverse(root, 0)
+        traverse(root, 0, shouldRecycle = true)
         synchronized(snapshotLock) {
             clearCachedRefsLocked()
             lastNodes = snapshots
@@ -121,11 +126,16 @@ class VoxAccessibilityService : AccessibilityService() {
     }
 
     fun clickNodeByIndex(index: Int): Boolean {
-        val (node, snap) = synchronized(snapshotLock) {
-            lastNodeRefs[index] to lastNodes.firstOrNull { it.index == index }
+        val (nodeCopy, snap) = synchronized(snapshotLock) {
+            val copy = lastNodeRefs[index]?.let { runCatching { obtainCopy(it) }.getOrNull() }
+            copy to lastNodes.firstOrNull { it.index == index }
         }
-        if (node != null && tryClickNodeOrParent(node)) {
-            return true
+        try {
+            if (nodeCopy != null && runCatching { tryClickNodeOrParent(nodeCopy) }.getOrDefault(false)) {
+                return true
+            }
+        } finally {
+            recycleIfLegacy(nodeCopy)
         }
         return if (snap != null) tapCoordinates(snap.centerX.toFloat(), snap.centerY.toFloat()) else false
     }
@@ -139,50 +149,81 @@ class VoxAccessibilityService : AccessibilityService() {
 
     fun typeText(text: String, targetIndex: Int? = null): Boolean {
         val root = rootInActiveWindow ?: return false
-        val targetNode: AccessibilityNodeInfo? = when {
-            targetIndex != null -> synchronized(snapshotLock) { lastNodeRefs[targetIndex] }
-            else -> findFocusedOrFirstEditable(root)
+        var cachedCopy: AccessibilityNodeInfo? = null
+        var editable: AccessibilityNodeInfo? = null
+        var editableIsCopy = false
+        try {
+            cachedCopy = if (targetIndex != null) {
+                synchronized(snapshotLock) {
+                    lastNodeRefs[targetIndex]?.let { runCatching { obtainCopy(it) }.getOrNull() }
+                }
+            } else {
+                null
+            }
+            editable = cachedCopy?.let { findEditableSelfOrChild(it) }
+            if (editable != null) {
+                editableIsCopy = (editable === cachedCopy)
+            } else {
+                editable = findFocusedOrFirstEditable(root)
+                editableIsCopy = (editable === root)
+            }
+
+            if (editable != null) {
+                editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                editable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }
+                if (editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    return true
+                }
+                // Fallback: copy to clipboard and paste (works reliably in WebViews & chats)
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("VoxPilot", text))
+                if (editable.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                    return true
+                }
+            }
+            return false
+        } finally {
+            if (editable != null && !editableIsCopy && editable !== root) recycleIfLegacy(editable)
+            recycleIfLegacy(cachedCopy)
+            recycleIfLegacy(root)
         }
-        val editable = targetNode?.let { findEditableSelfOrChild(it) } ?: findFocusedOrFirstEditable(root)
-        if (editable != null) {
-            editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            editable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            }
-            if (editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                return true
-            }
-            // Fallback: copy to clipboard and paste (works reliably in WebViews & chats)
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("VoxPilot", text))
-            if (editable.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
-                return true
-            }
-        }
-        return false
     }
 
     fun pressEnter(): Boolean {
         val root = rootInActiveWindow ?: return false
-        val focused = findFocusedOrFirstEditable(root) ?: return false
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-        } else {
-            false
+        var focused: AccessibilityNodeInfo? = null
+        return try {
+            focused = findFocusedOrFirstEditable(root) ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            } else {
+                false
+            }
+        } finally {
+            if (focused !== root) recycleIfLegacy(focused)
+            recycleIfLegacy(root)
         }
     }
 
     fun scroll(direction: String): Boolean {
         val dir = direction.lowercase().trim()
         val root = rootInActiveWindow
-        val scrollable = root?.let { findScrollableNode(it) }
-        if (scrollable != null) {
-            val action = when (dir) {
-                "up", "backward", "prev", "previous", "top" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        var scrollable: AccessibilityNodeInfo? = null
+        try {
+            scrollable = root?.let { findScrollableNode(it) }
+            if (scrollable != null) {
+                val action = when (dir) {
+                    "up", "backward", "prev", "previous", "top" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                }
+                if (scrollable.performAction(action)) return true
             }
-            if (scrollable.performAction(action)) return true
+        } finally {
+            if (scrollable !== root) recycleIfLegacy(scrollable)
+            recycleIfLegacy(root)
         }
         // Fallback: dispatch realistic swipe gesture across screen
         val dm = resources.displayMetrics
@@ -265,37 +306,51 @@ class VoxAccessibilityService : AccessibilityService() {
         var hops = 0
         while (current != null && hops < 6) {
             if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                if (current !== node) recycleIfLegacy(current)
                 return true
             }
-            current = current.parent
+            val nextParent = current.parent
+            if (current !== node) recycleIfLegacy(current)
+            current = nextParent
             hops++
         }
+        if (current !== node) recycleIfLegacy(current)
         return false
     }
 
     private fun findFocusedOrFirstEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let {
-            if (it.isEditable) return it
+        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { focused ->
+            if (focused.isEditable && focused.isVisibleToUser) return focused
+            recycleIfLegacy(focused)
         }
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 220) {
-            val n = queue.removeFirst()
-            visited++
-            if (n.isEditable && n.isVisibleToUser) return n
-            for (i in 0 until n.childCount) {
-                n.getChild(i)?.let(queue::addLast)
+        try {
+            while (queue.isNotEmpty() && visited < 220) {
+                val n = queue.removeFirst()
+                visited++
+                if (n.isEditable && n.isVisibleToUser) return n
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let(queue::addLast)
+                }
+                if (n !== root) recycleIfLegacy(n)
+            }
+            return null
+        } finally {
+            while (queue.isNotEmpty()) {
+                val leftover = queue.removeFirst()
+                if (leftover !== root) recycleIfLegacy(leftover)
             }
         }
-        return null
     }
 
     private fun findEditableSelfOrChild(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isEditable) return node
+        if (node.isEditable && node.isVisibleToUser) return node
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            if (child.isEditable) return child
+            if (child.isEditable && child.isVisibleToUser) return child
+            recycleIfLegacy(child)
         }
         return null
     }
@@ -304,26 +359,47 @@ class VoxAccessibilityService : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 200) {
-            val n = queue.removeFirst()
-            visited++
-            if (n.isScrollable && n.isVisibleToUser) return n
-            for (i in 0 until n.childCount) {
-                n.getChild(i)?.let(queue::addLast)
+        try {
+            while (queue.isNotEmpty() && visited < 200) {
+                val n = queue.removeFirst()
+                visited++
+                if (n.isScrollable && n.isVisibleToUser) return n
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let(queue::addLast)
+                }
+                if (n !== root) recycleIfLegacy(n)
+            }
+            return null
+        } finally {
+            while (queue.isNotEmpty()) {
+                val leftover = queue.removeFirst()
+                if (leftover !== root) recycleIfLegacy(leftover)
             }
         }
-        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun obtainCopy(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            AccessibilityNodeInfo(node)
+        } else {
+            AccessibilityNodeInfo.obtain(node)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun recycleIfLegacy(node: AccessibilityNodeInfo?) {
+        if (node != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { node.recycle() }
+        }
     }
 
     private fun clearCachedRefs() {
         synchronized(snapshotLock) { clearCachedRefsLocked() }
     }
 
-    @Suppress("DEPRECATION")
     private fun clearCachedRefsLocked() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            lastNodeRefs.values.forEach { runCatching { it.recycle() } }
-        }
+        lastNodeRefs.values.forEach { recycleIfLegacy(it) }
         lastNodeRefs = emptyMap()
         lastNodes = emptyList()
     }

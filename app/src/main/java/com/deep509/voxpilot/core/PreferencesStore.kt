@@ -54,15 +54,19 @@ class PreferencesStore(context: Context) {
 
     fun save(value: VoxSettings) {
         val editor = prefs.edit()
-        if (value.apiKey.isBlank()) {
-            editor.remove(KEY_API_KEY_ENC).remove(KEY_API_KEY_LEGACY)
-        } else {
-            val enc = encrypt(value.apiKey.trim())
-            if (enc != null) {
-                editor.putString(KEY_API_KEY_ENC, enc).remove(KEY_API_KEY_LEGACY)
+        val trimmedKey = value.apiKey.trim()
+        val previousKey = _settings.value.apiKey.trim()
+        if (trimmedKey != previousKey || (!prefs.contains(KEY_API_KEY_ENC) && !prefs.contains(KEY_API_KEY_LEGACY) && trimmedKey.isNotBlank())) {
+            if (trimmedKey.isBlank()) {
+                editor.remove(KEY_API_KEY_ENC).remove(KEY_API_KEY_LEGACY)
             } else {
-                // Rare fallback if Keystore is unavailable on custom ROM
-                editor.putString(KEY_API_KEY_LEGACY, value.apiKey.trim())
+                val enc = encrypt(trimmedKey)
+                if (enc != null) {
+                    editor.putString(KEY_API_KEY_ENC, enc).remove(KEY_API_KEY_LEGACY)
+                } else {
+                    // Rare fallback if Keystore is unavailable on custom ROM
+                    editor.putString(KEY_API_KEY_LEGACY, trimmedKey)
+                }
             }
         }
         editor.putString(KEY_MODEL, value.model)
@@ -73,7 +77,7 @@ class PreferencesStore(context: Context) {
             .putString(KEY_LANG, value.languageTag)
             .putBoolean(KEY_AUTO_BUBBLE, value.autoReturnToBubble)
             .apply()
-        _settings.value = value
+        _settings.value = value.copy(apiKey = trimmedKey)
     }
 
     private fun getOrCreateKey(): SecretKey {

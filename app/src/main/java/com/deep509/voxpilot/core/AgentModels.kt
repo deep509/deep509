@@ -132,7 +132,9 @@ data class PendingConfirmation(
     val id: String,
     val prompt: String,
     val action: AgentAction,
-    val followUpGoal: String? = null
+    val followUpGoal: String? = null,
+    val historyLog: List<String> = emptyList(),
+    val nextStepIndex: Int = 0
 )
 
 data class ActionResult(

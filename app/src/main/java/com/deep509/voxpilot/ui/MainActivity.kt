@@ -103,6 +103,8 @@ private fun VoxPilotRoot(
     var selectedTab by remember { mutableIntStateOf(0) }
     var permTick by remember { mutableIntStateOf(0) }
     var installedApps by remember { mutableStateOf(app.appCatalog.getAll()) }
+    var voiceTriggerPending by remember { mutableStateOf(initialVoiceTrigger) }
+    val currentPhase by androidx.compose.runtime.rememberUpdatedState(uiState.phase)
 
     val refreshPerms: () -> Unit = { permTick++ }
     DisposableEffect(lifecycleOwner) {
@@ -110,10 +112,11 @@ private fun VoxPilotRoot(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 refreshPerms()
-                if (initialVoiceTrigger &&
+                if (voiceTriggerPending &&
                     ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-                    uiState.phase == AgentPhase.IDLE
+                    currentPhase == AgentPhase.IDLE
                 ) {
+                    voiceTriggerPending = false
                     app.orchestrator.startVoiceListening()
                 }
             }
