@@ -58,6 +58,8 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     settings: VoxSettings,
     geminiClient: GeminiClient,
+    isWakeWordRunning: Boolean = false,
+    onToggleWakeWord: () -> Unit = {},
     onUpdateSettings: ((VoxSettings) -> VoxSettings) -> Unit
 ) {
     var apiKeyDraft by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
@@ -217,6 +219,13 @@ fun SettingsScreen(
                 subtitle = "Ask before making calls, sending SMS, or WhatsApp messages",
                 checked = settings.confirmRiskyActions,
                 onChange = { v -> onUpdateSettings { it.copy(confirmRiskyActions = v) } }
+            )
+            Spacer(Modifier.height(6.dp))
+            ToggleRow(
+                title = "Hands-free \"Hey Vox\"",
+                subtitle = "Keeps mic active in background for wake-word commands (uses more battery). Or add the VoxPilot Quick Settings tile.",
+                checked = isWakeWordRunning,
+                onChange = { onToggleWakeWord() }
             )
             Spacer(Modifier.height(8.dp))
             Text(

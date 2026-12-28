@@ -3,6 +3,7 @@ package com.deep509.voxpilot.core
 import com.deep509.voxpilot.services.FloatingBubbleService
 import com.deep509.voxpilot.services.VoiceEngine
 import com.deep509.voxpilot.services.VoxAccessibilityService
+import com.deep509.voxpilot.services.WakeWordService
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +53,11 @@ class AgentOrchestrator(
         scope.launch {
             FloatingBubbleService.isRunning.collect { running ->
                 _uiState.update { it.copy(isBubbleRunning = running) }
+            }
+        }
+        scope.launch {
+            WakeWordService.isRunning.collect { running ->
+                _uiState.update { it.copy(isWakeWordRunning = running) }
             }
         }
         scope.launch {

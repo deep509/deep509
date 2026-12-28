@@ -42,7 +42,11 @@ data class PermissionItem(
 )
 
 @Composable
-fun PermissionsScreen(items: List<PermissionItem>) {
+fun PermissionsScreen(
+    items: List<PermissionItem>,
+    isAccessibilityConnected: Boolean = true,
+    onOpenAppInfo: () -> Unit = {}
+) {
     val grantedCount = items.count { it.granted }
 
     Column(
@@ -63,6 +67,49 @@ fun PermissionsScreen(items: List<PermissionItem>) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 18.dp)
         ) {
+            if (!isAccessibilityConnected) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = VoxColors.Amber.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, VoxColors.Amber.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text(
+                                text = "Accessibility blocked or turning off?",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontSize = 14.sp,
+                                color = VoxColors.Amber
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "On Android 13–15, sideloaded apps show \"Restricted setting\" until unlocked once:\n" +
+                                    "1. Tap Open App Info below.\n" +
+                                    "2. Tap ⋮ (top right) → Allow restricted settings.\n" +
+                                    "3. Come back and enable Accessibility Service.\n" +
+                                    "Also set Battery to Unrestricted so Android doesn't turn it off.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Button(
+                                onClick = onOpenAppInfo,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = VoxColors.Amber),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    "Open App Info",
+                                    color = VoxColors.Obsidian,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             items(items) { item ->
                 Surface(
                     shape = RoundedCornerShape(16.dp),

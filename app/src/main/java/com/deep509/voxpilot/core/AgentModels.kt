@@ -168,6 +168,7 @@ data class AgentUiState(
     val maxSteps: Int = 8,
     val micRmsDb: Float = 0f,
     val isBubbleRunning: Boolean = false,
+    val isWakeWordRunning: Boolean = false,
     val isAccessibilityConnected: Boolean = false,
     val activeAppPackage: String = "",
     val pendingConfirmation: PendingConfirmation? = null,

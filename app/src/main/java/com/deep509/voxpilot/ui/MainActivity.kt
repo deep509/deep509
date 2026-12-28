@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -43,6 +44,7 @@ import com.deep509.voxpilot.VoxPilotApp
 import com.deep509.voxpilot.core.AgentPhase
 import com.deep509.voxpilot.services.FloatingBubbleService
 import com.deep509.voxpilot.services.VoxAccessibilityService
+import com.deep509.voxpilot.services.WakeWordService
 import com.deep509.voxpilot.ui.screens.AppsCapabilitiesScreen
 import com.deep509.voxpilot.ui.screens.HomeScreen
 import com.deep509.voxpilot.ui.screens.PermissionItem
@@ -305,6 +307,25 @@ private fun buildPermissionChecklist(
                 description = "Toggle Do Not Disturb mode on or off by voice.",
                 granted = nm.isNotificationPolicyAccessGranted,
                 onGrant = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
+            )
+        )
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        add(
+            PermissionItem(
+                title = "Unrestricted Battery",
+                description = "Prevents Android/OEM savers from stopping Accessibility, bubble, or Hey Vox.",
+                granted = pm.isIgnoringBatteryOptimizations(context.packageName),
+                onGrant = {
+                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    runCatching { context.startActivity(intent) }.onFailure {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    }
+                }
             )
         )
     }

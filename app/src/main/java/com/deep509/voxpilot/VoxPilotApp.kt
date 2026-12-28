@@ -60,10 +60,21 @@ class VoxPilotApp : Application() {
                 setShowBadge(false)
             }
             nm.createNotificationChannel(channel)
+
+            val wakeChannel = NotificationChannel(
+                WAKE_CHANNEL_ID,
+                getString(R.string.wake_channel_name),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = getString(R.string.wake_channel_desc)
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(wakeChannel)
         }
     }
 
     companion object {
         const val BUBBLE_CHANNEL_ID = "voxpilot_bubble_channel"
+        const val WAKE_CHANNEL_ID = "voxpilot_wake_channel"
     }
 }

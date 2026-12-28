@@ -6,4 +6,9 @@
     <string name="bubble_channel_desc">Keeps the draggable voice command bubble available over other apps.</string>
     <string name="bubble_notif_title">VoxPilot is ready</string>
     <string name="bubble_notif_text">Tap the floating mic bubble over any app to give a voice command.</string>
+    <string name="tile_label">VoxPilot</string>
+    <string name="wake_channel_name">VoxPilot Hands-Free</string>
+    <string name="wake_channel_desc">Keeps \"Hey Vox\" wake-word listening active when enabled.</string>
+    <string name="wake_notif_title">VoxPilot Hands-Free is listening</string>
+    <string name="wake_notif_text">Say \"Hey Vox\" followed by your command.</string>
 </resources>
