@@ -380,7 +380,7 @@ class DeviceController(
         val hasCallPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
             PackageManager.PERMISSION_GRANTED
         val intentAction = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        val intent = Intent(intentAction, Uri.parse("tel:${Uri.encode(phone)}")).apply {
+        val intent = Intent(intentAction, Uri.fromParts("tel", phone, null)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
@@ -405,10 +405,15 @@ class DeviceController(
                 @Suppress("DEPRECATION")
                 SmsManager.getDefault()
             }
-            smsManager.sendTextMessage(phone, null, message, null, null)
+            val parts = smsManager.divideMessage(message)
+            if (parts.size > 1) {
+                smsManager.sendMultipartTextMessage(phone, null, parts, null, null)
+            } else {
+                smsManager.sendTextMessage(phone, null, message, null, null)
+            }
             ActionResult(true, "Sent SMS to $displayName: \"$message\"", "Message sent to $displayName.")
         } else {
-            val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(phone)}")).apply {
+            val intent = Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", phone, null)).apply {
                 putExtra("sms_body", message)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -419,13 +424,19 @@ class DeviceController(
 
     private fun openWhatsApp(target: String, message: String): ActionResult {
         val resolved = resolveContactNumber(target)
-        val digits = (resolved?.first ?: target).filter { it.isDigit() }
+        val rawNumber = resolved?.first ?: target
+        val hasPlus = rawNumber.trim().startsWith("+")
+        val digits = rawNumber.filter { it.isDigit() }
         val displayName = resolved?.second ?: target
         val encodedMsg = URLEncoder.encode(message, "UTF-8")
 
         val uri = if (digits.length >= 7) {
-            // Add default Indian country code if user passed a plain 10-digit local number
-            val normalizedPhone = if (digits.length == 10) "91$digits" else digits
+            val isIndiaLocale = defaultCountryCode().equals("91")
+            val normalizedPhone = if (!hasPlus && digits.length == 10 && isIndiaLocale) {
+                "91$digits"
+            } else {
+                digits
+            }
             Uri.parse("https://api.whatsapp.com/send?phone=$normalizedPhone&text=$encodedMsg")
         } else {
             Uri.parse("https://api.whatsapp.com/send?text=$encodedMsg")
@@ -445,6 +456,18 @@ class DeviceController(
             "Opened WhatsApp for $displayName.",
             shouldContinueAgentLoop = message.isNotBlank() && digits.length >= 7
         )
+    }
+
+    private fun defaultCountryCode(): String {
+        val app = context.applicationContext as? com.deep509.voxpilot.VoxPilotApp
+        val langTag = app?.preferencesStore?.settings?.value?.languageTag.orEmpty()
+        return if (langTag.endsWith("-IN", ignoreCase = true) ||
+            Locale.getDefault().country.equals("IN", ignoreCase = true)
+        ) {
+            "91"
+        } else {
+            ""
+        }
     }
 
     private fun setAlarm(hour: Int?, minuteExtra: String, label: String): ActionResult {
@@ -604,7 +627,10 @@ class DeviceController(
                 if (name.isBlank() || num.isBlank()) continue
                 val nLow = name.lowercase(Locale.ROOT)
                 if (nLow == queryLower) return num to name
-                if (partialMatch == null && (nLow.contains(queryLower) || queryLower.contains(nLow))) {
+                val nameMatchesQuery = queryLower.length >= 2 && nLow.contains(queryLower)
+                val queryContainsName = nLow.length >= 3 && queryLower.length >= nLow.length + 1 &&
+                    Regex("\\b${Regex.escape(nLow)}\\b").containsMatchIn(queryLower)
+                if (partialMatch == null && (nameMatchesQuery || queryContainsName)) {
                     partialMatch = num to name
                 }
             }

@@ -155,6 +155,19 @@ class AppCatalog(private val context: Context) {
     }
 
     fun getCompactSummary(limit: Int = 80): String {
-        return getAll().take(limit).joinToString(", ") { it.label }
+        val priorityTokens = listOf(
+            "whatsapp", "youtube", "instagram", "telegram", "spotify", "chrome",
+            "gmail", "maps", "phone", "messages", "camera", "settings", "clock",
+            "photos", "pay", "phonepe", "paytm", "swiggy", "zomato", "uber", "amazon", "flipkart"
+        )
+        val all = getAll()
+        val (priority, rest) = all.partition { app ->
+            priorityTokens.any { token ->
+                app.normalizedLabel == token ||
+                    app.normalizedLabel.split(" ").contains(token) ||
+                    app.packageName.contains(token)
+            }
+        }
+        return (priority + rest).take(limit).joinToString(", ") { it.label }
     }
 }

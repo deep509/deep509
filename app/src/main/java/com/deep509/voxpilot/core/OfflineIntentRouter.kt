@@ -4,17 +4,15 @@ import java.util.Locale
 
 /**
  * Fast, zero-latency offline command router.
- * Handles direct device controls AND smart in-app screen commands (selecting
- * the 1st/2nd/3rd video or option, tapping buttons, searching inside ANY open
- * app, reading the screen) without needing an API key.
- * Complex multi-step/conversational requests return null so Gemini AI plans them.
+ * Combines PR #1 prefix & keyword-hijack fixes with v1.1.0 smart in-app control:
+ * ordinal video/option selection, YouTube/universal shortcuts, in-app search, and read-screen.
  */
 object OfflineIntentRouter {
 
     private val MULTI_STEP_MARKERS = listOf(
         " and then ", " then ", " after that ", " order ", " book ",
         " reply to ", " summarize ", " explain ", " find me ", " scroll until ",
-        " check my "
+        " check my ", " and search "
     )
 
     private val ORDINAL_WORD_PATTERN =
@@ -22,21 +20,22 @@ object OfflineIntentRouter {
     private val ITEM_TYPE_PATTERN =
         "(video|videos|short|shorts|reel|reels|result|results|option|options|item|items|post|posts|chat|chats|song|songs|card|button|link|one)"
 
-    fun parse(rawInput: String): AgentAction? {
-        val text = rawInput.trim().replace(Regex("\\s+"), " ")
-        if (text.isBlank()) return null
-        val lower = text.lowercase(Locale.ROOT)
-            .removePrefix("hey vox ")
-            .removePrefix("voxpilot ")
-            .removePrefix("vox ")
-            .removePrefix("please ")
-            .removePrefix("can you ")
+    private fun stripPrefixes(input: String): String {
+        return input.trim()
+            .replace(Regex("^(?:hey\\s+vox|voxpilot|vox|please|can\\s+you)\\s+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^(?:hey\\s+vox|voxpilot|vox|please|can\\s+you)\\s+", RegexOption.IGNORE_CASE), "")
             .trim()
+    }
+
+    fun parse(rawInput: String): AgentAction? {
+        val original = stripPrefixes(rawInput.trim().replace(Regex("\\s+"), " "))
+        if (original.isBlank()) return null
+        val lower = original.lowercase(Locale.ROOT)
 
         // Complex multi-step requests go straight to Gemini AI planner
         if (MULTI_STEP_MARKERS.any { lower.contains(it) }) return null
 
-        // 0. Screen reading ("what's on my screen", "read screen")
+        // 0. Screen reading
         if (lower in listOf("read screen", "read the screen", "what is on my screen", "what's on my screen", "whats on my screen", "describe screen")) {
             return AgentAction(ActionType.READ_SCREEN)
         }
@@ -67,15 +66,15 @@ object OfflineIntentRouter {
             val stream = if (lower.contains("media")) "media" else "ring"
             return AgentAction(ActionType.VOLUME_MUTE, valueBool = false, extra = stream)
         }
-        if (Regex("(volume up|increase volume|turn up the volume|raise volume|louder)").containsMatchIn(lower)) {
+        if (Regex("^(?:(?:turn up|increase|raise)\\s+(?:the\\s+)?(?:media\\s+|ring\\s+|alarm\\s+)?volume|(?:media\\s+|ring\\s+|alarm\\s+)?volume\\s+up|louder)$").matches(lower)) {
             val stream = if (lower.contains("alarm")) "alarm" else if (lower.contains("ring")) "ring" else "media"
             return AgentAction(ActionType.VOLUME_ADJUST, direction = "up", extra = stream)
         }
-        if (Regex("(volume down|decrease volume|turn down the volume|lower volume|quieter)").containsMatchIn(lower)) {
+        if (Regex("^(?:(?:turn down|decrease|lower)\\s+(?:the\\s+)?(?:media\\s+|ring\\s+|alarm\\s+)?volume|(?:media\\s+|ring\\s+|alarm\\s+)?volume\\s+down|quieter)$").matches(lower)) {
             val stream = if (lower.contains("alarm")) "alarm" else if (lower.contains("ring")) "ring" else "media"
             return AgentAction(ActionType.VOLUME_ADJUST, direction = "down", extra = stream)
         }
-        if (lower.contains("max volume") || lower.contains("full volume")) {
+        if (lower in listOf("max volume", "full volume", "maximum volume", "set max volume")) {
             return AgentAction(ActionType.VOLUME_ADJUST, direction = "max")
         }
 
@@ -84,10 +83,10 @@ object OfflineIntentRouter {
             val pct = m.groupValues[3].toIntOrNull()?.coerceIn(5, 100) ?: 60
             return AgentAction(ActionType.BRIGHTNESS_SET, valueInt = pct)
         }
-        if (lower.contains("increase brightness") || lower.contains("brightness up") || lower.contains("brighter")) {
+        if (Regex("^(?:increase brightness|brightness up|brighter|turn up brightness)$").matches(lower)) {
             return AgentAction(ActionType.BRIGHTNESS_ADJUST, direction = "up")
         }
-        if (lower.contains("decrease brightness") || lower.contains("brightness down") || lower.contains("dim screen") || lower.contains("darker")) {
+        if (Regex("^(?:decrease brightness|brightness down|dim screen|darker|turn down brightness)$").matches(lower)) {
             return AgentAction(ActionType.BRIGHTNESS_ADJUST, direction = "down")
         }
 
@@ -103,29 +102,30 @@ object OfflineIntentRouter {
         if (lower.contains("battery") && (lower.contains("level") || lower.contains("status") || lower.contains("percent") || lower.contains("how much") || lower == "battery")) {
             return AgentAction(ActionType.BATTERY_STATUS)
         }
-        if (lower.contains("screenshot") || lower.contains("screen shot")) {
+        if (lower in listOf("screenshot", "screen shot", "take screenshot", "take a screenshot", "capture screen")) {
             return AgentAction(ActionType.TAKE_SCREENSHOT)
         }
-        if (lower == "lock screen" || lower == "lock phone" || lower == "lock my phone") {
+        if (lower in listOf("lock screen", "lock phone", "lock my phone")) {
             return AgentAction(ActionType.LOCK_SCREEN)
         }
 
         // 6. Global Navigation
-        if (lower == "go back" || lower == "back") return AgentAction(ActionType.GLOBAL_BACK)
-        if (lower == "go home" || lower == "home" || lower == "home screen") return AgentAction(ActionType.GLOBAL_HOME)
-        if (lower == "recent apps" || lower == "recents" || lower == "show recent apps") return AgentAction(ActionType.GLOBAL_RECENTS)
-        if (lower == "open notifications" || lower == "show notifications" || lower == "notifications") return AgentAction(ActionType.GLOBAL_NOTIFICATIONS)
-        if (lower == "quick settings" || lower == "open quick settings" || lower == "pull down settings") return AgentAction(ActionType.GLOBAL_QUICK_SETTINGS)
-        if (lower == "split screen") return AgentAction(ActionType.GLOBAL_SPLIT_SCREEN)
-
-        // 7. Settings panels (only when explicitly about settings/toggles, not "select option" inside another app)
-        val settingsTopics = listOf("wifi", "wi-fi", "bluetooth", "airplane mode", "flight mode", "location", "gps", "hotspot", "mobile data", "dark mode", "display settings", "sound settings", "accessibility")
-        if (settingsTopics.any { lower.contains(it) }) {
-            val matched = settingsTopics.first { lower.contains(it) }
-            return AgentAction(ActionType.OPEN_SETTINGS_PANEL, target = matched)
+        when (lower) {
+            "go back", "back" -> return AgentAction(ActionType.GLOBAL_BACK)
+            "go home", "home", "home screen" -> return AgentAction(ActionType.GLOBAL_HOME)
+            "recent apps", "recents", "show recent apps" -> return AgentAction(ActionType.GLOBAL_RECENTS)
+            "open notifications", "show notifications", "notifications" -> return AgentAction(ActionType.GLOBAL_NOTIFICATIONS)
+            "quick settings", "open quick settings", "pull down settings" -> return AgentAction(ActionType.GLOBAL_QUICK_SETTINGS)
+            "split screen" -> return AgentAction(ActionType.GLOBAL_SPLIT_SCREEN)
         }
 
-        // 8. Smart ordinal selection inside ANY app ("select the video", "select second video", "tap first option", "open option 2")
+        // 7. Settings panels (anchored so "open wifi analyzer" launches the app instead!)
+        val settingsTopics = listOf("wifi", "wi-fi", "bluetooth", "airplane mode", "flight mode", "location", "gps", "hotspot", "mobile data", "dark mode", "display", "sound", "accessibility")
+        Regex("^(?:open|show|go to|toggle|turn on|turn off|enable|disable)?\\s*(?:the\\s+)?(${settingsTopics.joinToString("|")})(?:\\s+settings|\\s+panel)?$").matchEntire(lower)?.let { m ->
+            return AgentAction(ActionType.OPEN_SETTINGS_PANEL, target = m.groupValues[1].trim())
+        }
+
+        // 8. Smart ordinal selection inside ANY app ("select the video", "select second video", "choose option 3")
         Regex("^(?:select|choose|pick|tap|click|press|open|play)\\s+(?:on\\s+)?(?:the\\s+)?$ORDINAL_WORD_PATTERN\\s+$ITEM_TYPE_PATTERN$").matchEntire(lower)?.let { m ->
             val ord = ScreenTreeFormatter.parseOrdinal(m.groupValues[1]) ?: 1
             val hint = m.groupValues[2]
@@ -136,7 +136,6 @@ object OfflineIntentRouter {
             val num = m.groupValues[2].toIntOrNull() ?: 1
             return AgentAction(ActionType.CLICK_ORDINAL, valueInt = num, target = hint)
         }
-        // "select the video" / "play the video" / "select this option" -> picks 1st matching card/option
         Regex("^(?:select|choose|pick|play|open)\\s+(?:the|this)\\s+$ITEM_TYPE_PATTERN$").matchEntire(lower)?.let { m ->
             return AgentAction(ActionType.CLICK_ORDINAL, valueInt = 1, target = m.groupValues[1])
         }
@@ -156,7 +155,7 @@ object OfflineIntentRouter {
         if (Regex("^scroll\\s+(down|up|left|right)$").matches(lower)) {
             return AgentAction(ActionType.SCROLL, direction = lower.removePrefix("scroll ").trim())
         }
-        if (lower == "press enter" || lower == "hit enter" || lower == "submit") {
+        if (lower in listOf("press enter", "hit enter", "submit")) {
             return AgentAction(ActionType.PRESS_ENTER)
         }
         Regex("^(?:tap|click|press|hit|select|choose|pick)\\s+(?:on\\s+)?(?:the\\s+)?(.+?)(?:\\s+(?:button|option|tab|icon))?$").matchEntire(lower)?.let { m ->
@@ -165,7 +164,7 @@ object OfflineIntentRouter {
                 return AgentAction(ActionType.CLICK_TEXT, target = target)
             }
         }
-        Regex("^type\\s+(.+)$", RegexOption.IGNORE_CASE).matchEntire(text)?.let { m ->
+        Regex("^type\\s+(.+)$", RegexOption.IGNORE_CASE).matchEntire(original)?.let { m ->
             return AgentAction(ActionType.TYPE_TEXT, text = m.groupValues[1].trim())
         }
 
@@ -180,7 +179,7 @@ object OfflineIntentRouter {
             )
         }
         Regex("^(?:whatsapp|send whatsapp(?: message)? to)\\s+([\\w\\s+]+?)\\s+(?:saying|message|that|:)\\s*(.+)$", RegexOption.IGNORE_CASE)
-            .matchEntire(text.removePrefix("hey vox ").removePrefix("please ").trim())?.let { m ->
+            .matchEntire(original)?.let { m ->
                 val target = m.groupValues[1].trim()
                 val body = m.groupValues[2].trim()
                 return AgentAction(
@@ -192,7 +191,7 @@ object OfflineIntentRouter {
                 )
             }
         Regex("^(?:send sms|text|message)\\s+([\\w\\s+]+?)\\s+(?:saying|that|:)\\s*(.+)$", RegexOption.IGNORE_CASE)
-            .matchEntire(text.removePrefix("hey vox ").removePrefix("please ").trim())?.let { m ->
+            .matchEntire(original)?.let { m ->
                 val target = m.groupValues[1].trim()
                 val body = m.groupValues[2].trim()
                 return AgentAction(
@@ -223,7 +222,7 @@ object OfflineIntentRouter {
             }
             return AgentAction(ActionType.SET_TIMER, valueInt = secs)
         }
-        if (lower == "show alarms" || lower == "open alarms") return AgentAction(ActionType.SHOW_ALARMS)
+        if (lower in listOf("show alarms", "open alarms")) return AgentAction(ActionType.SHOW_ALARMS)
 
         // 13. Media controls
         when (lower) {
@@ -249,10 +248,10 @@ object OfflineIntentRouter {
         Regex("^search\\s+(.+)$").matchEntire(lower)?.let { m ->
             return AgentAction(ActionType.WEB_SEARCH, text = m.groupValues[1].trim())
         }
-        if (lower == "open camera" || lower == "take a photo" || lower == "camera") {
+        if (lower in listOf("open camera", "take a photo", "camera")) {
             return AgentAction(ActionType.OPEN_CAMERA)
         }
-        if (lower == "record video" || lower == "open video camera") {
+        if (lower in listOf("record video", "open video camera")) {
             return AgentAction(ActionType.OPEN_CAMERA, extra = "video")
         }
 

@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -143,8 +144,9 @@ private fun VoxPilotRoot(
     var selectedTab by remember { mutableIntStateOf(0) }
     var permTick by remember { mutableIntStateOf(0) }
     var installedApps by remember { mutableStateOf<List<InstalledApp>>(emptyList()) }
+    var voiceTriggerPending by remember { mutableStateOf(initialVoiceTrigger) }
+    val currentPhase by rememberUpdatedState(uiState.phase)
 
-    // Load installed apps off the main thread so startup never hangs or ANRs
     LaunchedEffect(Unit) {
         installedApps = app.orchestrator.refreshAppsAsync()
     }
@@ -155,10 +157,11 @@ private fun VoxPilotRoot(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 refreshPerms()
-                if (initialVoiceTrigger &&
+                if (voiceTriggerPending &&
                     ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-                    uiState.phase == AgentPhase.IDLE
+                    currentPhase == AgentPhase.IDLE
                 ) {
+                    voiceTriggerPending = false
                     app.orchestrator.startVoiceListening(
                         hostContext = hostActivity,
                         onFallbackToDialog = { launchFallbackVoice(settings.languageTag) }

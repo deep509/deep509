@@ -19,10 +19,10 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Central agent coordinator:
- *  Voice/Text -> OfflineIntentRouter (instant, including in-app ordinal/search/tap)
- *  OR Gemini autonomous multi-step loop -> Risky action confirmation
- *  -> DeviceController / VoxAccessibilityService (on IO dispatcher) -> TTS reply
+ * Central agent coordinator combining:
+ * - PR #1 multi-step continuation after risky-action confirmation
+ * - v1.1.0 background IO execution, focus-settle delay after bubble capture,
+ *   system voice dialog fallback, and in-app ordinal/search/read-screen actions.
  */
 class AgentOrchestrator(
     private val preferencesStore: PreferencesStore,
@@ -60,7 +60,6 @@ class AgentOrchestrator(
                 _uiState.update { it.copy(maxSteps = settings.maxAgentSteps) }
             }
         }
-        // Discover all installed apps off the main thread so startup is instant (zero ANR)
         scope.launch { refreshAppsAsync() }
     }
 
@@ -86,63 +85,51 @@ class AgentOrchestrator(
                 activeStepText = ""
             )
         }
-        val kwargs = if (hostContext != null) hostContext else null
-        if (kwargs != null) {
+        val onReady = {
+            _uiState.update { it.copy(phase = AgentPhase.LISTENING, statusBanner = "Listening...") }
+        }
+        val onRms: (Float) -> Unit = { rms -> _uiState.update { it.copy(micRmsDb = rms) } }
+        val onPartial: (String) -> Unit = { partial ->
+            _uiState.update { it.copy(liveTranscript = partial, statusBanner = partial) }
+        }
+        val onFinal: (String) -> Unit = { text ->
+            _uiState.update { it.copy(liveTranscript = text, micRmsDb = 0f) }
+            onFinished?.invoke()
+            submitCommand(text, initialDelayMs = submitDelayMs)
+        }
+        val onError: (String, Boolean) -> Unit = { err, canFallback ->
+            if (canFallback && onFallbackToDialog != null) {
+                onFallbackToDialog()
+            } else {
+                _uiState.update {
+                    it.copy(
+                        phase = if (err == "Voice cancelled") AgentPhase.IDLE else AgentPhase.ERROR,
+                        statusBanner = err,
+                        micRmsDb = 0f
+                    )
+                }
+                onFinished?.invoke()
+            }
+        }
+
+        if (hostContext != null) {
             voiceEngine.startListening(
                 languageTag = lang,
-                hostContext = kwargs,
-                onReady = {
-                    _uiState.update { it.copy(phase = AgentPhase.LISTENING, statusBanner = "Listening...") }
-                },
-                onRms = { rms -> _uiState.update { it.copy(micRmsDb = rms) } },
-                onPartial = { partial -> _uiState.update { it.copy(liveTranscript = partial, statusBanner = partial) } },
-                onFinal = { text ->
-                    _uiState.update { it.copy(liveTranscript = text, micRmsDb = 0f) }
-                    onFinished?.invoke()
-                    submitCommand(text, initialDelayMs = submitDelayMs)
-                },
-                onError = { err, canFallback ->
-                    if (canFallback && onFallbackToDialog != null) {
-                        onFallbackToDialog()
-                    } else {
-                        _uiState.update {
-                            it.copy(
-                                phase = if (err == "Voice cancelled") AgentPhase.IDLE else AgentPhase.ERROR,
-                                statusBanner = err,
-                                micRmsDb = 0f
-                            )
-                        }
-                        onFinished?.invoke()
-                    }
-                }
+                hostContext = hostContext,
+                onReady = onReady,
+                onRms = onRms,
+                onPartial = onPartial,
+                onFinal = onFinal,
+                onError = onError
             )
         } else {
             voiceEngine.startListening(
                 languageTag = lang,
-                onReady = {
-                    _uiState.update { it.copy(phase = AgentPhase.LISTENING, statusBanner = "Listening...") }
-                },
-                onRms = { rms -> _uiState.update { it.copy(micRmsDb = rms) } },
-                onPartial = { partial -> _uiState.update { it.copy(liveTranscript = partial, statusBanner = partial) } },
-                onFinal = { text ->
-                    _uiState.update { it.copy(liveTranscript = text, micRmsDb = 0f) }
-                    onFinished?.invoke()
-                    submitCommand(text, initialDelayMs = submitDelayMs)
-                },
-                onError = { err, canFallback ->
-                    if (canFallback && onFallbackToDialog != null) {
-                        onFallbackToDialog()
-                    } else {
-                        _uiState.update {
-                            it.copy(
-                                phase = if (err == "Voice cancelled") AgentPhase.IDLE else AgentPhase.ERROR,
-                                statusBanner = err,
-                                micRmsDb = 0f
-                            )
-                        }
-                        onFinished?.invoke()
-                    }
-                }
+                onReady = onReady,
+                onRms = onRms,
+                onPartial = onPartial,
+                onFinal = onFinal,
+                onError = onError
             )
         }
     }
@@ -170,10 +157,8 @@ class AgentOrchestrator(
                 )
             }
 
-            // Wait briefly when triggered from VoiceCaptureActivity so YouTube/target app regains focus!
             if (initialDelayMs > 0L) delay(initialDelayMs)
 
-            // 1. Offline-first fast path when in HYBRID or OFFLINE_ONLY mode
             if (settings.mode != AgentMode.AI_ONLY) {
                 val offlineAction = OfflineIntentRouter.parse(command)
                 if (offlineAction != null) {
@@ -182,7 +167,6 @@ class AgentOrchestrator(
                 }
             }
 
-            // 2. If offline-only mode or no API key, explain clearly
             if (settings.mode == AgentMode.OFFLINE_ONLY) {
                 val msg = "I didn't match an offline command for \"$command\". Try \"select first video\", \"tap Subscribe\", \"search for cats\", or add a Gemini API key in Settings for full AI planning."
                 finishWithAgentMessage(msg, isError = false)
@@ -195,16 +179,20 @@ class AgentOrchestrator(
                 return@launch
             }
 
-            // 3. Autonomous multi-step Gemini agent loop
             runGeminiAgentLoop(command, settings)
         }
     }
 
-    private suspend fun runGeminiAgentLoop(goal: String, settings: VoxSettings) {
-        val history = mutableListOf<String>()
+    private suspend fun runGeminiAgentLoop(
+        goal: String,
+        settings: VoxSettings,
+        initialHistory: List<String> = emptyList(),
+        startStep: Int = 0
+    ) {
+        val history = initialHistory.toMutableList()
         val installedSummary = withContext(Dispatchers.IO) { appCatalog.getCompactSummary(limit = 75) }
 
-        for (step in 0 until settings.maxAgentSteps) {
+        for (step in startStep until settings.maxAgentSteps) {
             _uiState.update {
                 it.copy(
                     phase = AgentPhase.THINKING,
@@ -248,7 +236,9 @@ class AgentOrchestrator(
                     id = UUID.randomUUID().toString(),
                     prompt = prompt,
                     action = action,
-                    followUpGoal = goal
+                    followUpGoal = goal,
+                    historyLog = history.toList(),
+                    nextStepIndex = step + 1
                 )
                 _uiState.update {
                     it.copy(
@@ -287,7 +277,7 @@ class AgentOrchestrator(
             delay(if (action.type == ActionType.OPEN_APP || action.type == ActionType.SEND_WHATSAPP) 1400L else 750L)
         }
 
-        finishWithAgentMessage("Reached max steps (${settings.maxAgentSteps}). Check the screen and continue if needed.", isError = false)
+        finishWithAgentMessage("Reached max steps (${settings.maxAgentSteps}). Please check the screen and continue if needed.", isError = false)
     }
 
     private suspend fun handleSingleAction(action: AgentAction, badge: String) {
@@ -323,10 +313,37 @@ class AgentOrchestrator(
 
     fun confirmPendingAction() {
         val pending = _uiState.value.pendingConfirmation ?: return
-        _uiState.update { it.copy(pendingConfirmation = null, phase = AgentPhase.ACTING) }
-        scope.launch {
+        _uiState.update {
+            it.copy(
+                pendingConfirmation = null,
+                phase = AgentPhase.ACTING,
+                activeStepText = describeAction(pending.action),
+                statusBanner = describeAction(pending.action)
+            )
+        }
+        val settings = preferencesStore.settings.value
+        activeJob = scope.launch {
             val result = withContext(Dispatchers.IO) { deviceController.execute(pending.action) }
-            finishWithAgentMessage(result.summary, isError = !result.ok, badge = "Confirmed", speakText = result.speakable)
+            val followUp = pending.followUpGoal
+            if (result.ok &&
+                !followUp.isNullOrBlank() &&
+                result.shouldContinueAgentLoop &&
+                settings.apiKey.isNotBlank() &&
+                settings.mode != AgentMode.OFFLINE_ONLY &&
+                pending.nextStepIndex < settings.maxAgentSteps
+            ) {
+                val updatedHistory = pending.historyLog + "${describeAction(pending.action)} -> OK: ${result.summary}"
+                appendMessage(MessageSender.STEP, result.summary, badge = "Confirmed")
+                delay(if (pending.action.type == ActionType.OPEN_APP || pending.action.type == ActionType.SEND_WHATSAPP) 1400L else 750L)
+                runGeminiAgentLoop(
+                    goal = followUp,
+                    settings = settings,
+                    initialHistory = updatedHistory,
+                    startStep = pending.nextStepIndex
+                )
+            } else {
+                finishWithAgentMessage(result.summary, isError = !result.ok, badge = "Confirmed", speakText = result.speakable)
+            }
         }
     }
 

@@ -41,8 +41,8 @@ import kotlin.math.abs
 
 /**
  * Draggable translucent floating mic bubble that stays over ANY app.
- * Uses a pure monochrome notification icon (ic_stat_vox) and caches orb
- * drawables per phase to avoid crashes and GC churn on Android 8-15 devices.
+ * Combines PR #1 edge-anchoring (status pill never pushes bubble off-screen)
+ * with v1.1.0 crash hardening, monochrome notification icon, and phase drawable caching.
  */
 class FloatingBubbleService : Service() {
 
@@ -52,6 +52,8 @@ class FloatingBubbleService : Service() {
     private var bubbleIcon: ImageView? = null
     private var statusPill: TextView? = null
     private var lastPhase: AgentPhase? = null
+    private var bubbleSizePx: Int = 0
+    private var snappedToRight: Boolean = true
     private lateinit var layoutParams: WindowManager.LayoutParams
 
     override fun onCreate() {
@@ -133,7 +135,7 @@ class FloatingBubbleService : Service() {
 
     private fun createBubbleView() {
         val dm = resources.displayMetrics
-        val bubbleSize = dp(58)
+        bubbleSizePx = dp(58)
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -141,6 +143,7 @@ class FloatingBubbleService : Service() {
             isClickable = false
             isFocusable = false
         }
+        rootContainer = container
 
         val pill = TextView(this).apply {
             visibility = View.GONE
@@ -160,9 +163,6 @@ class FloatingBubbleService : Service() {
         statusPill = pill
 
         val icon = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(bubbleSize, bubbleSize).apply {
-                marginStart = dp(6)
-            }
             setPadding(dp(14), dp(14), dp(14), dp(14))
             setImageResource(R.drawable.ic_stat_vox)
             setColorFilter(Color.WHITE)
@@ -172,34 +172,56 @@ class FloatingBubbleService : Service() {
         bubbleIcon = icon
         lastPhase = AgentPhase.IDLE
 
-        container.addView(pill)
-        container.addView(icon)
-
         layoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = dm.widthPixels - bubbleSize - dp(16)
-            y = (dm.heightPixels * 0.42f).toInt()
+            y = clampY((dm.heightPixels * 0.42f).toInt(), dm.heightPixels)
         }
+        applyEdgeAnchor(toRight = true)
 
-        setupDragAndTap(container, icon, dm.widthPixels, dm.heightPixels, bubbleSize)
+        setupDragAndTap(container, icon)
         windowManager.addView(container, layoutParams)
-        rootContainer = container
     }
 
-    private fun setupDragAndTap(
-        container: View,
-        icon: View,
-        screenWidth: Int,
-        screenHeight: Int,
-        bubbleSize: Int
-    ) {
+    /**
+     * Anchors the bubble to the nearest screen edge using START or END gravity so that
+     * expanding/collapsing the status pill never pushes the bubble icon off-screen.
+     */
+    private fun applyEdgeAnchor(toRight: Boolean) {
+        val container = rootContainer ?: return
+        val icon = bubbleIcon ?: return
+        val pill = statusPill ?: return
+        snappedToRight = toRight
+
+        container.removeAllViews()
+        val gap = dp(6)
+        val iconParams = LinearLayout.LayoutParams(bubbleSizePx, bubbleSizePx)
+        if (toRight) {
+            iconParams.marginStart = gap
+            iconParams.marginEnd = 0
+            container.addView(pill)
+            container.addView(icon, iconParams)
+            layoutParams.gravity = Gravity.TOP or Gravity.END
+        } else {
+            iconParams.marginStart = 0
+            iconParams.marginEnd = gap
+            container.addView(icon, iconParams)
+            container.addView(pill)
+            layoutParams.gravity = Gravity.TOP or Gravity.START
+        }
+        layoutParams.x = dp(10)
+    }
+
+    private fun clampY(rawY: Int, screenHeight: Int): Int {
+        val maxY = (screenHeight - bubbleSizePx - dp(48)).coerceAtLeast(dp(36))
+        return rawY.coerceIn(dp(36), maxY)
+    }
+
+    private fun setupDragAndTap(container: View, icon: View) {
         var startX = 0
         var startY = 0
         var touchX = 0f
@@ -208,24 +230,37 @@ class FloatingBubbleService : Service() {
         var moved = false
 
         icon.setOnTouchListener { _, event ->
+            val dm = resources.displayMetrics
+            val screenWidth = dm.widthPixels
+            val screenHeight = dm.heightPixels
+
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = layoutParams.x
-                    startY = layoutParams.y
                     touchX = event.rawX
                     touchY = event.rawY
                     downTime = System.currentTimeMillis()
                     moved = false
+                    val loc = IntArray(2)
+                    icon.getLocationOnScreen(loc)
+                    startX = loc[0]
+                    startY = layoutParams.y
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
-                    if (abs(dx) > 10 || abs(dy) > 10) moved = true
-                    layoutParams.x = (startX + dx).coerceIn(0, (screenWidth - bubbleSize).coerceAtLeast(0))
-                    layoutParams.y = (startY + dy).coerceIn(dp(36), (screenHeight - bubbleSize - dp(48)).coerceAtLeast(dp(36)))
-                    runCatching { windowManager.updateViewLayout(container, layoutParams) }
+                    if (!moved && (abs(dx) > 10 || abs(dy) > 10)) {
+                        moved = true
+                        statusPill?.visibility = View.GONE
+                        layoutParams.gravity = Gravity.TOP or Gravity.START
+                    }
+                    if (moved) {
+                        val maxX = (screenWidth - bubbleSizePx).coerceAtLeast(0)
+                        layoutParams.x = (startX + dx).coerceIn(0, maxX)
+                        layoutParams.y = clampY(startY + dy, screenHeight)
+                        runCatching { windowManager.updateViewLayout(container, layoutParams) }
+                    }
                     true
                 }
 
@@ -238,12 +273,17 @@ class FloatingBubbleService : Service() {
                             onBubbleTap()
                         }
                     } else {
-                        val targetX = if (layoutParams.x + bubbleSize / 2 < screenWidth / 2) {
-                            dp(10)
-                        } else {
-                            (screenWidth - bubbleSize - dp(10)).coerceAtLeast(dp(10))
-                        }
-                        layoutParams.x = targetX
+                        val snapRight = (layoutParams.x + bubbleSizePx / 2) >= (screenWidth / 2)
+                        applyEdgeAnchor(toRight = snapRight)
+                        runCatching { windowManager.updateViewLayout(container, layoutParams) }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    if (moved) {
+                        val snapRight = (layoutParams.x + bubbleSizePx / 2) >= (screenWidth / 2)
+                        applyEdgeAnchor(toRight = snapRight)
                         runCatching { windowManager.updateViewLayout(container, layoutParams) }
                     }
                     true
@@ -256,31 +296,39 @@ class FloatingBubbleService : Service() {
 
     private fun onBubbleTap() {
         val app = application as VoxPilotApp
-        val phase = app.orchestrator.uiState.value.phase
-        if (phase == AgentPhase.LISTENING || phase == AgentPhase.THINKING || phase == AgentPhase.ACTING) {
-            app.orchestrator.cancelActiveTask()
-            return
-        }
-        val captureIntent = Intent(this, VoiceCaptureActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
-        runCatching { startActivity(captureIntent) }.onFailure { err ->
-            CrashLogger.logNonFatal(this, "FloatingBubbleService.openCapture", err)
+        when (app.orchestrator.uiState.value.phase) {
+            AgentPhase.LISTENING, AgentPhase.THINKING, AgentPhase.ACTING -> {
+                app.orchestrator.cancelActiveTask()
+            }
+            AgentPhase.AWAITING_CONFIRMATION -> {
+                openMainApp()
+            }
+            else -> {
+                val captureIntent = Intent(this, VoiceCaptureActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                runCatching { startActivity(captureIntent) }.onFailure { err ->
+                    CrashLogger.logNonFatal(this, "FloatingBubbleService.openCapture", err)
+                }
+            }
         }
     }
 
     private fun onBubbleLongPress() {
         val app = application as VoxPilotApp
-        val phase = app.orchestrator.uiState.value.phase
-        if (phase != AgentPhase.IDLE) {
+        if (app.orchestrator.uiState.value.phase != AgentPhase.IDLE) {
             app.orchestrator.cancelActiveTask()
         } else {
-            val openApp = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }
-            runCatching { startActivity(openApp) }.onFailure { err ->
-                CrashLogger.logNonFatal(this, "FloatingBubbleService.openMain", err)
-            }
+            openMainApp()
+        }
+    }
+
+    private fun openMainApp() {
+        val openApp = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        runCatching { startActivity(openApp) }.onFailure { err ->
+            CrashLogger.logNonFatal(this, "FloatingBubbleService.openMain", err)
         }
     }
 
@@ -298,7 +346,7 @@ class FloatingBubbleService : Service() {
                     AgentPhase.THINKING -> "Thinking..."
                     AgentPhase.ACTING -> state.activeStepText.ifBlank { "Acting..." }
                     AgentPhase.SPEAKING -> state.statusBanner
-                    AgentPhase.AWAITING_CONFIRMATION -> "Tap VoxPilot to confirm"
+                    AgentPhase.AWAITING_CONFIRMATION -> "Tap to confirm"
                     AgentPhase.ERROR -> state.statusBanner
                 }
                 statusPill?.apply {
