@@ -65,6 +65,9 @@ class DeviceController(
 
                 ActionType.CLICK_NODE -> clickNode(action.nodeIndex)
                 ActionType.CLICK_TEXT -> clickText(action.target.ifBlank { action.text })
+                ActionType.CLICK_ORDINAL -> clickOrdinal(action.valueInt ?: 1, action.target)
+                ActionType.IN_APP_SEARCH -> searchInActiveApp(action.text.ifBlank { action.target })
+                ActionType.READ_SCREEN -> readScreen()
                 ActionType.TAP_COORDS -> tapCoords(action.x, action.y)
                 ActionType.TYPE_TEXT -> typeText(action.text, action.nodeIndex)
                 ActionType.SCROLL -> scroll(action.direction.ifBlank { "down" })
@@ -290,10 +293,46 @@ class DeviceController(
             ?: return ActionResult(false, "Accessibility Service is not enabled.")
         val matched = svc.clickNodeByText(label)
         return if (matched != null) {
-            ActionResult(true, "Tapped \"$matched\"", "Tapped $matched.", shouldContinueAgentLoop = true)
+            ActionResult(true, "Selected \"$matched\"", "Selected $matched.", shouldContinueAgentLoop = true)
         } else {
             ActionResult(false, "Couldn't find \"$label\" on screen.", "I couldn't see $label on the screen.")
         }
+    }
+
+    private fun clickOrdinal(ordinal: Int, categoryHint: String): ActionResult {
+        val svc = VoxAccessibilityService.instance
+            ?: return ActionResult(false, "Accessibility Service is not enabled. Enable it in Setup to control inside apps.")
+        val matched = svc.clickOrdinal(ordinal, categoryHint)
+        val desc = categoryHint.ifBlank { "item" }
+        val ordText = if (ordinal == -1) "last" else "#$ordinal"
+        return if (matched != null) {
+            ActionResult(
+                true,
+                "Selected $ordText $desc: \"$matched\"",
+                "Selected ${matched.take(45)}.",
+                shouldContinueAgentLoop = true
+            )
+        } else {
+            ActionResult(false, "Couldn't find $ordText $desc on screen.", "I couldn't find that $desc on this screen.")
+        }
+    }
+
+    private fun searchInActiveApp(query: String): ActionResult {
+        val svc = VoxAccessibilityService.instance
+            ?: return ActionResult(false, "Accessibility Service is not enabled. Enable it in Setup to search inside apps.")
+        val ok = svc.searchInActiveApp(query)
+        return if (ok) {
+            ActionResult(true, "Searched in app for \"$query\"", "Searching for $query.", shouldContinueAgentLoop = true)
+        } else {
+            ActionResult(false, "Couldn't find a search box in this app.", "I couldn't find a search box here.")
+        }
+    }
+
+    private fun readScreen(): ActionResult {
+        val svc = VoxAccessibilityService.instance
+            ?: return ActionResult(false, "Accessibility Service is not enabled.")
+        val summary = svc.readScreenSummary()
+        return ActionResult(true, summary, summary)
     }
 
     private fun tapCoords(x: Int?, y: Int?): ActionResult {

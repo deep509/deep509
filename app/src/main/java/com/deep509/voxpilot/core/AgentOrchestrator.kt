@@ -1,5 +1,6 @@
 package com.deep509.voxpilot.core
 
+import android.content.Context
 import com.deep509.voxpilot.services.FloatingBubbleService
 import com.deep509.voxpilot.services.VoiceEngine
 import com.deep509.voxpilot.services.VoxAccessibilityService
@@ -13,13 +14,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Central agent coordinator:
- *  Voice/Text -> OfflineIntentRouter (instant) OR Gemini autonomous multi-step loop
- *  -> Risky action confirmation -> DeviceController / VoxAccessibilityService -> TTS reply
+ *  Voice/Text -> OfflineIntentRouter (instant, including in-app ordinal/search/tap)
+ *  OR Gemini autonomous multi-step loop -> Risky action confirmation
+ *  -> DeviceController / VoxAccessibilityService (on IO dispatcher) -> TTS reply
  */
 class AgentOrchestrator(
     private val preferencesStore: PreferencesStore,
@@ -57,16 +60,22 @@ class AgentOrchestrator(
                 _uiState.update { it.copy(maxSteps = settings.maxAgentSteps) }
             }
         }
-        refreshApps()
+        // Discover all installed apps off the main thread so startup is instant (zero ANR)
+        scope.launch { refreshAppsAsync() }
     }
 
-    fun refreshApps(): List<InstalledApp> {
-        val apps = appCatalog.refresh()
+    suspend fun refreshAppsAsync(): List<InstalledApp> {
+        val apps = withContext(Dispatchers.IO) { appCatalog.refresh() }
         _uiState.update { it.copy(installedAppCount = apps.size) }
         return apps
     }
 
-    fun startVoiceListening(onFinished: (() -> Unit)? = null) {
+    fun startVoiceListening(
+        hostContext: Context? = null,
+        submitDelayMs: Long = 0L,
+        onFallbackToDialog: (() -> Unit)? = null,
+        onFinished: (() -> Unit)? = null
+    ) {
         cancelActiveTask(silent = true)
         val lang = preferencesStore.settings.value.languageTag
         _uiState.update {
@@ -77,40 +86,72 @@ class AgentOrchestrator(
                 activeStepText = ""
             )
         }
-        voiceEngine.startListening(
-            languageTag = lang,
-            onReady = {
-                _uiState.update { it.copy(phase = AgentPhase.LISTENING, statusBanner = "Listening...") }
-            },
-            onRms = { rms ->
-                _uiState.update { it.copy(micRmsDb = rms) }
-            },
-            onPartial = { partial ->
-                _uiState.update { it.copy(liveTranscript = partial, statusBanner = partial) }
-            },
-            onFinal = { text ->
-                _uiState.update { it.copy(liveTranscript = text, micRmsDb = 0f) }
-                onFinished?.invoke()
-                submitCommand(text)
-            },
-            onError = { err ->
-                _uiState.update {
-                    it.copy(
-                        phase = if (err == "Voice cancelled") AgentPhase.IDLE else AgentPhase.ERROR,
-                        statusBanner = err,
-                        micRmsDb = 0f
-                    )
+        val kwargs = if (hostContext != null) hostContext else null
+        if (kwargs != null) {
+            voiceEngine.startListening(
+                languageTag = lang,
+                hostContext = kwargs,
+                onReady = {
+                    _uiState.update { it.copy(phase = AgentPhase.LISTENING, statusBanner = "Listening...") }
+                },
+                onRms = { rms -> _uiState.update { it.copy(micRmsDb = rms) } },
+                onPartial = { partial -> _uiState.update { it.copy(liveTranscript = partial, statusBanner = partial) } },
+                onFinal = { text ->
+                    _uiState.update { it.copy(liveTranscript = text, micRmsDb = 0f) }
+                    onFinished?.invoke()
+                    submitCommand(text, initialDelayMs = submitDelayMs)
+                },
+                onError = { err, canFallback ->
+                    if (canFallback && onFallbackToDialog != null) {
+                        onFallbackToDialog()
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                phase = if (err == "Voice cancelled") AgentPhase.IDLE else AgentPhase.ERROR,
+                                statusBanner = err,
+                                micRmsDb = 0f
+                            )
+                        }
+                        onFinished?.invoke()
+                    }
                 }
-                onFinished?.invoke()
-            }
-        )
+            )
+        } else {
+            voiceEngine.startListening(
+                languageTag = lang,
+                onReady = {
+                    _uiState.update { it.copy(phase = AgentPhase.LISTENING, statusBanner = "Listening...") }
+                },
+                onRms = { rms -> _uiState.update { it.copy(micRmsDb = rms) } },
+                onPartial = { partial -> _uiState.update { it.copy(liveTranscript = partial, statusBanner = partial) } },
+                onFinal = { text ->
+                    _uiState.update { it.copy(liveTranscript = text, micRmsDb = 0f) }
+                    onFinished?.invoke()
+                    submitCommand(text, initialDelayMs = submitDelayMs)
+                },
+                onError = { err, canFallback ->
+                    if (canFallback && onFallbackToDialog != null) {
+                        onFallbackToDialog()
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                phase = if (err == "Voice cancelled") AgentPhase.IDLE else AgentPhase.ERROR,
+                                statusBanner = err,
+                                micRmsDb = 0f
+                            )
+                        }
+                        onFinished?.invoke()
+                    }
+                }
+            )
+        }
     }
 
     fun stopVoiceListening() {
         voiceEngine.stopListening()
     }
 
-    fun submitCommand(rawText: String) {
+    fun submitCommand(rawText: String, initialDelayMs: Long = 0L) {
         val command = rawText.trim()
         if (command.isBlank()) return
         cancelActiveTask(silent = true)
@@ -129,6 +170,9 @@ class AgentOrchestrator(
                 )
             }
 
+            // Wait briefly when triggered from VoiceCaptureActivity so YouTube/target app regains focus!
+            if (initialDelayMs > 0L) delay(initialDelayMs)
+
             // 1. Offline-first fast path when in HYBRID or OFFLINE_ONLY mode
             if (settings.mode != AgentMode.AI_ONLY) {
                 val offlineAction = OfflineIntentRouter.parse(command)
@@ -138,15 +182,15 @@ class AgentOrchestrator(
                 }
             }
 
-            // 2. If offline-only mode or no API key, explain gracefully
+            // 2. If offline-only mode or no API key, explain clearly
             if (settings.mode == AgentMode.OFFLINE_ONLY) {
-                val msg = "I didn't match an offline command for \"$command\". Switch to Hybrid mode and add a Gemini API key in Settings for full AI screen control."
+                val msg = "I didn't match an offline command for \"$command\". Try \"select first video\", \"tap Subscribe\", \"search for cats\", or add a Gemini API key in Settings for full AI planning."
                 finishWithAgentMessage(msg, isError = false)
                 return@launch
             }
 
             if (settings.apiKey.isBlank()) {
-                val msg = "Add your Gemini API key in Settings to unlock AI reasoning & multi-step control across any app. Offline commands like \"turn on flashlight\" or \"open YouTube\" work right now."
+                val msg = "Add your Gemini API key in Settings for multi-step AI tasks. Right now, offline commands work inside any app — try \"select first video\", \"select second option\", \"tap Subscribe\", or \"search for music\"."
                 finishWithAgentMessage(msg, isError = false)
                 return@launch
             }
@@ -158,7 +202,7 @@ class AgentOrchestrator(
 
     private suspend fun runGeminiAgentLoop(goal: String, settings: VoxSettings) {
         val history = mutableListOf<String>()
-        val installedSummary = appCatalog.getCompactSummary(limit = 75)
+        val installedSummary = withContext(Dispatchers.IO) { appCatalog.getCompactSummary(limit = 75) }
 
         for (step in 0 until settings.maxAgentSteps) {
             _uiState.update {
@@ -170,7 +214,7 @@ class AgentOrchestrator(
                 )
             }
 
-            val screenSummary = captureCompactScreen()
+            val screenSummary = withContext(Dispatchers.IO) { captureCompactScreen() }
             val planResult = geminiClient.planNextAction(
                 apiKey = settings.apiKey,
                 model = settings.model,
@@ -187,7 +231,6 @@ class AgentOrchestrator(
                 return
             }
 
-            // Terminal or clarification actions
             if (action.type == ActionType.DONE ||
                 action.type == ActionType.SPEAK_ONLY ||
                 action.type == ActionType.ASK_CLARIFY
@@ -197,7 +240,6 @@ class AgentOrchestrator(
                 return
             }
 
-            // Ask confirmation before risky actions
             if (shouldConfirm(action, settings)) {
                 val prompt = action.confirmationPrompt.ifBlank {
                     "Confirm action: ${action.type.name.replace('_', ' ').lowercase()}?"
@@ -230,27 +272,25 @@ class AgentOrchestrator(
             }
             appendMessage(MessageSender.STEP, stepLabel, badge = "Step ${step + 1}")
 
-            val execResult = deviceController.execute(action)
+            val execResult = withContext(Dispatchers.IO) { deviceController.execute(action) }
             history.add("$stepLabel -> ${if (execResult.ok) "OK" else "FAIL"}: ${execResult.summary}")
 
-            if (!execResult.ok) {
-                // Let AI recover once if Accessibility failed, unless it's a permission problem
-                if (execResult.summary.contains("permission", ignoreCase = true) ||
-                    execResult.summary.contains("Accessibility Service", ignoreCase = true)
-                ) {
-                    finishWithAgentMessage(execResult.summary, isError = true)
-                    return
-                }
+            if (!execResult.ok && (
+                    execResult.summary.contains("permission", ignoreCase = true) ||
+                        execResult.summary.contains("Accessibility Service", ignoreCase = true)
+                    )
+            ) {
+                finishWithAgentMessage(execResult.summary, isError = true)
+                return
             }
 
-            // Small pause so Android UI settles before capturing the next screen snapshot
             delay(if (action.type == ActionType.OPEN_APP || action.type == ActionType.SEND_WHATSAPP) 1400L else 750L)
         }
 
-        finishWithAgentMessage("Reached max steps (${settings.maxAgentSteps}). Please check the screen and continue if needed.", isError = false)
+        finishWithAgentMessage("Reached max steps (${settings.maxAgentSteps}). Check the screen and continue if needed.", isError = false)
     }
 
-    private fun handleSingleAction(action: AgentAction, badge: String) {
+    private suspend fun handleSingleAction(action: AgentAction, badge: String) {
         val settings = preferencesStore.settings.value
         if (shouldConfirm(action, settings)) {
             val prompt = action.confirmationPrompt.ifBlank {
@@ -273,18 +313,21 @@ class AgentOrchestrator(
             return
         }
 
+        val stepLabel = describeAction(action)
         _uiState.update {
-            it.copy(phase = AgentPhase.ACTING, statusBanner = describeAction(action), activeStepText = describeAction(action))
+            it.copy(phase = AgentPhase.ACTING, statusBanner = stepLabel, activeStepText = stepLabel)
         }
-        val result = deviceController.execute(action)
+        val result = withContext(Dispatchers.IO) { deviceController.execute(action) }
         finishWithAgentMessage(result.summary, isError = !result.ok, badge = badge, speakText = result.speakable)
     }
 
     fun confirmPendingAction() {
         val pending = _uiState.value.pendingConfirmation ?: return
         _uiState.update { it.copy(pendingConfirmation = null, phase = AgentPhase.ACTING) }
-        val result = deviceController.execute(pending.action)
-        finishWithAgentMessage(result.summary, isError = !result.ok, badge = "Confirmed", speakText = result.speakable)
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { deviceController.execute(pending.action) }
+            finishWithAgentMessage(result.summary, isError = !result.ok, badge = "Confirmed", speakText = result.speakable)
+        }
     }
 
     fun cancelPendingAction() {
@@ -317,7 +360,7 @@ class AgentOrchestrator(
 
     private fun captureCompactScreen(): String {
         val svc = VoxAccessibilityService.instance
-            ?: return "ACTIVE_APP: (Accessibility Service is OFF — you can still use direct Android intents like OPEN_APP, CALL_CONTACT, SET_ALARM, FLASHLIGHT, VOLUME_SET, WEB_SEARCH, etc.)"
+            ?: return "ACTIVE_APP: (Accessibility Service is OFF — enable it in Setup so I can read & control inside any app.)"
         val (pkg, nodes) = svc.captureScreen()
         return ScreenTreeFormatter.formatForModel(pkg, nodes)
     }
@@ -367,7 +410,13 @@ class AgentOrchestrator(
         return when (action.type) {
             ActionType.OPEN_APP -> "Opening ${action.appName.ifBlank { action.target }}"
             ActionType.CLICK_NODE -> "Tapping item [${action.nodeIndex ?: "?"}]"
-            ActionType.CLICK_TEXT -> "Tapping \"${action.target}\""
+            ActionType.CLICK_TEXT -> "Selecting \"${action.target}\""
+            ActionType.CLICK_ORDINAL -> {
+                val ordLabel = if (action.valueInt == -1) "last" else "#${action.valueInt ?: 1}"
+                "Selecting $ordLabel ${action.target.ifBlank { "item" }}"
+            }
+            ActionType.IN_APP_SEARCH -> "Searching in app for \"${action.text}\""
+            ActionType.READ_SCREEN -> "Reading current screen"
             ActionType.TAP_COORDS -> "Tapping screen (${action.x},${action.y})"
             ActionType.TYPE_TEXT -> "Typing \"${action.text.take(30)}\""
             ActionType.SCROLL -> "Scrolling ${action.direction.ifBlank { "down" }}"

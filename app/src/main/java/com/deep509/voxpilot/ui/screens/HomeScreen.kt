@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BubbleChart
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -415,7 +416,7 @@ fun HomeScreen(
                     .clip(CircleShape)
                     .background(VoxColors.Cyan)
             ) {
-                Icon(Icons.Rounded.Send, contentDescription = "Send command", tint = VoxColors.Obsidian)
+                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send command", tint = VoxColors.Obsidian)
             }
         }
     }

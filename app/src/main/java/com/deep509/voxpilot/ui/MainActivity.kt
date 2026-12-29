@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.speech.RecognizerIntent
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,11 +29,13 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -41,6 +45,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.deep509.voxpilot.VoxPilotApp
 import com.deep509.voxpilot.core.AgentPhase
+import com.deep509.voxpilot.core.InstalledApp
 import com.deep509.voxpilot.services.FloatingBubbleService
 import com.deep509.voxpilot.services.VoxAccessibilityService
 import com.deep509.voxpilot.ui.screens.AppsCapabilitiesScreen
@@ -50,6 +55,7 @@ import com.deep509.voxpilot.ui.screens.PermissionsScreen
 import com.deep509.voxpilot.ui.screens.SettingsScreen
 import com.deep509.voxpilot.ui.theme.VoxColors
 import com.deep509.voxpilot.ui.theme.VoxPilotTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -61,6 +67,18 @@ class MainActivity : ComponentActivity() {
         onPermissionUpdated?.invoke()
     }
 
+    private val fallbackVoiceLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val text = result.data
+            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            ?.firstOrNull()
+            ?.trim()
+        if (!text.isNullOrBlank()) {
+            (application as VoxPilotApp).orchestrator.submitCommand(text)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as VoxPilotApp
@@ -69,8 +87,19 @@ class MainActivity : ComponentActivity() {
             VoxPilotTheme {
                 VoxPilotRoot(
                     app = app,
-                    requestPermissions = { perms -> runtimePermLauncher.launch(perms) },
+                    hostActivity = this,
+                    requestPermissions = { perms -> runCatching { runtimePermLauncher.launch(perms) } },
                     registerRefreshCallback = { cb -> onPermissionUpdated = cb },
+                    launchFallbackVoice = { lang ->
+                        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a command for VoxPilot")
+                        }
+                        runCatching { fallbackVoiceLauncher.launch(i) }.onFailure {
+                            Toast.makeText(this, "No speech recognition app found", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     initialVoiceTrigger = intent?.action == Intent.ACTION_VOICE_COMMAND
                 )
             }
@@ -82,27 +111,43 @@ class MainActivity : ComponentActivity() {
         if (intent.action == Intent.ACTION_VOICE_COMMAND) {
             val app = application as VoxPilotApp
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                app.orchestrator.startVoiceListening()
+                app.orchestrator.startVoiceListening(hostContext = this)
             }
         }
+    }
+}
+
+private fun safeStartActivity(context: Context, intent: Intent) {
+    runCatching {
+        context.startActivity(intent)
+    }.onFailure {
+        Toast.makeText(context, "Could not open that settings screen on this device.", Toast.LENGTH_SHORT).show()
     }
 }
 
 @Composable
 private fun VoxPilotRoot(
     app: VoxPilotApp,
+    hostActivity: ComponentActivity,
     requestPermissions: (Array<String>) -> Unit,
     registerRefreshCallback: (() -> Unit) -> Unit,
+    launchFallbackVoice: (String) -> Unit,
     initialVoiceTrigger: Boolean
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     val uiState by app.orchestrator.uiState.collectAsState()
     val settings by app.preferencesStore.settings.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var permTick by remember { mutableIntStateOf(0) }
-    var installedApps by remember { mutableStateOf(app.appCatalog.getAll()) }
+    var installedApps by remember { mutableStateOf<List<InstalledApp>>(emptyList()) }
+
+    // Load installed apps off the main thread so startup never hangs or ANRs
+    LaunchedEffect(Unit) {
+        installedApps = app.orchestrator.refreshAppsAsync()
+    }
 
     val refreshPerms: () -> Unit = { permTick++ }
     DisposableEffect(lifecycleOwner) {
@@ -114,7 +159,10 @@ private fun VoxPilotRoot(
                     ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
                     uiState.phase == AgentPhase.IDLE
                 ) {
-                    app.orchestrator.startVoiceListening()
+                    app.orchestrator.startVoiceListening(
+                        hostContext = hostActivity,
+                        onFallbackToDialog = { launchFallbackVoice(settings.languageTag) }
+                    )
                 }
             }
         }
@@ -166,7 +214,10 @@ private fun VoxPilotRoot(
                             else -> {
                                 val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                                 if (hasMic) {
-                                    app.orchestrator.startVoiceListening()
+                                    app.orchestrator.startVoiceListening(
+                                        hostContext = hostActivity,
+                                        onFallbackToDialog = { launchFallbackVoice(settings.languageTag) }
+                                    )
                                 } else {
                                     requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO))
                                 }
@@ -179,9 +230,13 @@ private fun VoxPilotRoot(
                         if (uiState.isBubbleRunning) {
                             FloatingBubbleService.stop(context)
                         } else if (Settings.canDrawOverlays(context)) {
-                            FloatingBubbleService.start(context)
+                            val ok = FloatingBubbleService.start(context)
+                            if (!ok) {
+                                Toast.makeText(context, "Could not start bubble. Check Settings → Crash Log.", Toast.LENGTH_LONG).show()
+                            }
                         } else {
-                            context.startActivity(
+                            safeStartActivity(
+                                context,
                                 Intent(
                                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                     Uri.parse("package:${context.packageName}")
@@ -197,7 +252,9 @@ private fun VoxPilotRoot(
 
                 1 -> AppsCapabilitiesScreen(
                     apps = installedApps,
-                    onRefresh = { installedApps = app.orchestrator.refreshApps() },
+                    onRefresh = {
+                        scope.launch { installedApps = app.orchestrator.refreshAppsAsync() }
+                    },
                     onRunCommand = { cmd ->
                         selectedTab = 0
                         app.orchestrator.submitCommand(cmd)
@@ -221,7 +278,7 @@ private fun buildPermissionChecklist(
     a11yConnected: Boolean,
     requestPermissions: (Array<String>) -> Unit
 ): List<PermissionItem> {
-    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    val nm = runCatching { context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager }.getOrNull()
     fun hasPerm(p: String) = ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
 
     return buildList {
@@ -237,10 +294,10 @@ private fun buildPermissionChecklist(
         add(
             PermissionItem(
                 title = "Accessibility Service",
-                description = "Lets VoxPilot read screens, tap buttons, type text, scroll, and control any app.",
+                description = "Lets VoxPilot read screens, select videos/options, type, scroll & search inside ANY app.",
                 granted = a11yConnected || VoxAccessibilityService.instance != null,
                 required = true,
-                onGrant = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                onGrant = { safeStartActivity(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
             )
         )
         add(
@@ -250,7 +307,8 @@ private fun buildPermissionChecklist(
                 granted = Settings.canDrawOverlays(context),
                 required = true,
                 onGrant = {
-                    context.startActivity(
+                    safeStartActivity(
+                        context,
                         Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
                     )
                 }
@@ -290,7 +348,8 @@ private fun buildPermissionChecklist(
                 description = "Adjust screen brightness levels directly.",
                 granted = Settings.System.canWrite(context),
                 onGrant = {
-                    context.startActivity(
+                    safeStartActivity(
+                        context,
                         Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}"))
                     )
                 }
@@ -300,8 +359,8 @@ private fun buildPermissionChecklist(
             PermissionItem(
                 title = "Do Not Disturb Access",
                 description = "Toggle Do Not Disturb mode on or off by voice.",
-                granted = nm.isNotificationPolicyAccessGranted,
-                onGrant = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
+                granted = runCatching { nm?.isNotificationPolicyAccessGranted == true }.getOrDefault(false),
+                onGrant = { safeStartActivity(context, Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
             )
         )
     }

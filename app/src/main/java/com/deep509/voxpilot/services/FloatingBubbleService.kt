@@ -26,6 +26,7 @@ import androidx.core.app.ServiceCompat
 import com.deep509.voxpilot.R
 import com.deep509.voxpilot.VoxPilotApp
 import com.deep509.voxpilot.core.AgentPhase
+import com.deep509.voxpilot.core.CrashLogger
 import com.deep509.voxpilot.ui.MainActivity
 import com.deep509.voxpilot.ui.VoiceCaptureActivity
 import kotlinx.coroutines.CoroutineScope
@@ -40,9 +41,8 @@ import kotlin.math.abs
 
 /**
  * Draggable translucent floating mic bubble that stays over ANY app.
- * - Tap bubble -> starts listening immediately via translucent VoiceCaptureActivity
- * - Long-press bubble -> cancels active command (or opens VoxPilot when idle)
- * - Drag anywhere -> smoothly snaps to nearest screen edge
+ * Uses a pure monochrome notification icon (ic_stat_vox) and caches orb
+ * drawables per phase to avoid crashes and GC churn on Android 8-15 devices.
  */
 class FloatingBubbleService : Service() {
 
@@ -51,6 +51,7 @@ class FloatingBubbleService : Service() {
     private var rootContainer: LinearLayout? = null
     private var bubbleIcon: ImageView? = null
     private var statusPill: TextView? = null
+    private var lastPhase: AgentPhase? = null
     private lateinit var layoutParams: WindowManager.LayoutParams
 
     override fun onCreate() {
@@ -59,11 +60,20 @@ class FloatingBubbleService : Service() {
             stopSelf()
             return
         }
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        startForegroundSafe()
-        createBubbleView()
-        observeAgentState()
-        _isRunning.value = true
+        val startedFgs = startForegroundSafe()
+        if (!startedFgs) {
+            stopSelf()
+            return
+        }
+        try {
+            windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            createBubbleView()
+            observeAgentState()
+            _isRunning.value = true
+        } catch (t: Throwable) {
+            CrashLogger.logNonFatal(this, "FloatingBubbleService.onCreate", t)
+            stopSelf()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -86,7 +96,7 @@ class FloatingBubbleService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startForegroundSafe() {
+    private fun startForegroundSafe(): Boolean = runCatching {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -100,7 +110,7 @@ class FloatingBubbleService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notification: Notification = NotificationCompat.Builder(this, VoxPilotApp.BUBBLE_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_vox)
+            .setSmallIcon(R.drawable.ic_stat_vox)
             .setContentTitle(getString(R.string.bubble_notif_title))
             .setContentText(getString(R.string.bubble_notif_text))
             .setContentIntent(openIntent)
@@ -115,6 +125,10 @@ class FloatingBubbleService : Service() {
             0
         }
         ServiceCompat.startForeground(this, NOTIF_ID, notification, fgsType)
+        true
+    }.getOrElse { err ->
+        CrashLogger.logNonFatal(this, "FloatingBubbleService.startForeground", err)
+        false
     }
 
     private fun createBubbleView() {
@@ -124,14 +138,14 @@ class FloatingBubbleService : Service() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            isClickable = true
+            isClickable = false
             isFocusable = false
         }
 
         val pill = TextView(this).apply {
             visibility = View.GONE
             maxLines = 2
-            maxWidth = dp(210)
+            maxWidth = dp(215)
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -150,21 +164,21 @@ class FloatingBubbleService : Service() {
                 marginStart = dp(6)
             }
             setPadding(dp(14), dp(14), dp(14), dp(14))
-            setImageResource(android.R.drawable.ic_btn_speak_now)
+            setImageResource(R.drawable.ic_stat_vox)
             setColorFilter(Color.WHITE)
             elevation = dp(10).toFloat()
             background = createOrbDrawable(AgentPhase.IDLE)
         }
         bubbleIcon = icon
+        lastPhase = AgentPhase.IDLE
 
         container.addView(pill)
         container.addView(icon)
 
-        val windowType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         layoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            windowType,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
@@ -209,8 +223,8 @@ class FloatingBubbleService : Service() {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
                     if (abs(dx) > 10 || abs(dy) > 10) moved = true
-                    layoutParams.x = (startX + dx).coerceIn(0, screenWidth - bubbleSize)
-                    layoutParams.y = (startY + dy).coerceIn(dp(36), screenHeight - bubbleSize - dp(48))
+                    layoutParams.x = (startX + dx).coerceIn(0, (screenWidth - bubbleSize).coerceAtLeast(0))
+                    layoutParams.y = (startY + dy).coerceIn(dp(36), (screenHeight - bubbleSize - dp(48)).coerceAtLeast(dp(36)))
                     runCatching { windowManager.updateViewLayout(container, layoutParams) }
                     true
                 }
@@ -224,11 +238,10 @@ class FloatingBubbleService : Service() {
                             onBubbleTap()
                         }
                     } else {
-                        // Snap to closest horizontal edge for clean one-hand ergonomics
                         val targetX = if (layoutParams.x + bubbleSize / 2 < screenWidth / 2) {
                             dp(10)
                         } else {
-                            screenWidth - bubbleSize - dp(10)
+                            (screenWidth - bubbleSize - dp(10)).coerceAtLeast(dp(10))
                         }
                         layoutParams.x = targetX
                         runCatching { windowManager.updateViewLayout(container, layoutParams) }
@@ -251,7 +264,9 @@ class FloatingBubbleService : Service() {
         val captureIntent = Intent(this, VoiceCaptureActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
-        startActivity(captureIntent)
+        runCatching { startActivity(captureIntent) }.onFailure { err ->
+            CrashLogger.logNonFatal(this, "FloatingBubbleService.openCapture", err)
+        }
     }
 
     private fun onBubbleLongPress() {
@@ -263,7 +278,9 @@ class FloatingBubbleService : Service() {
             val openApp = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
-            startActivity(openApp)
+            runCatching { startActivity(openApp) }.onFailure { err ->
+                CrashLogger.logNonFatal(this, "FloatingBubbleService.openMain", err)
+            }
         }
     }
 
@@ -271,7 +288,10 @@ class FloatingBubbleService : Service() {
         val app = application as VoxPilotApp
         scope.launch {
             app.orchestrator.uiState.collect { state ->
-                bubbleIcon?.background = createOrbDrawable(state.phase)
+                if (state.phase != lastPhase) {
+                    lastPhase = state.phase
+                    bubbleIcon?.background = createOrbDrawable(state.phase)
+                }
                 val pillText = when (state.phase) {
                     AgentPhase.IDLE -> ""
                     AgentPhase.LISTENING -> state.liveTranscript.ifBlank { "Listening..." }
@@ -324,17 +344,21 @@ class FloatingBubbleService : Service() {
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
-        fun start(context: Context) {
+        fun start(context: Context): Boolean = runCatching {
             val intent = Intent(context, FloatingBubbleService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }
+            true
+        }.getOrElse { err ->
+            CrashLogger.logNonFatal(context, "FloatingBubbleService.start", err)
+            false
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, FloatingBubbleService::class.java))
+            runCatching { context.stopService(Intent(context, FloatingBubbleService::class.java)) }
         }
     }
 }

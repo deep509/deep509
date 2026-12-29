@@ -100,6 +100,9 @@ enum class ActionType {
     // Screen Interaction (Accessibility)
     CLICK_NODE,
     CLICK_TEXT,
+    CLICK_ORDINAL,
+    IN_APP_SEARCH,
+    READ_SCREEN,
     TAP_COORDS,
     TYPE_TEXT,
     SCROLL,

@@ -95,9 +95,34 @@ class OfflineIntentRouterTest {
     }
 
     @Test
+    fun parsesSmartInAppSelectionAndSearch() {
+        val v1 = OfflineIntentRouter.parse("select the video")
+        assertEquals(ActionType.CLICK_ORDINAL, v1?.type)
+        assertEquals(1, v1?.valueInt)
+        assertEquals("video", v1?.target)
+
+        val v2 = OfflineIntentRouter.parse("select the second video")
+        assertEquals(ActionType.CLICK_ORDINAL, v2?.type)
+        assertEquals(2, v2?.valueInt)
+
+        val opt = OfflineIntentRouter.parse("choose option 3")
+        assertEquals(ActionType.CLICK_ORDINAL, opt?.type)
+        assertEquals(3, opt?.valueInt)
+        assertEquals("option", opt?.target)
+
+        assertEquals("skip", OfflineIntentRouter.parse("skip ad")?.target)
+        assertEquals("subscribe", OfflineIntentRouter.parse("subscribe")?.target)
+        assertEquals(ActionType.IN_APP_SEARCH, OfflineIntentRouter.parse("search for funny cats")?.type)
+        assertEquals("funny cats", OfflineIntentRouter.parse("search for funny cats")?.text)
+        assertEquals(ActionType.READ_SCREEN, OfflineIntentRouter.parse("what's on my screen")?.type)
+        assertEquals(ActionType.CLICK_TEXT, OfflineIntentRouter.parse("select Downloads option")?.type)
+        assertEquals("downloads", OfflineIntentRouter.parse("select Downloads option")?.target)
+    }
+
+    @Test
     fun multiStepCommandsFallThroughToGemini() {
         assertNull(OfflineIntentRouter.parse("Open YouTube and then search for Android Compose"))
-        assertNull(OfflineIntentRouter.parse("What's on my screen right now?"))
         assertNull(OfflineIntentRouter.parse("Find me the cheapest flight to Delhi"))
+        assertNull(OfflineIntentRouter.parse("Summarize this page for me"))
     }
 }

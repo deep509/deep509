@@ -47,7 +47,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
 import com.deep509.voxpilot.core.AgentMode
+import com.deep509.voxpilot.core.CrashLogger
 import com.deep509.voxpilot.core.GeminiClient
 import com.deep509.voxpilot.core.VoxSettings
 import com.deep509.voxpilot.ui.theme.VoxColors
@@ -60,6 +66,8 @@ fun SettingsScreen(
     geminiClient: GeminiClient,
     onUpdateSettings: ((VoxSettings) -> VoxSettings) -> Unit
 ) {
+    val context = LocalContext.current
+    var crashLog by remember { mutableStateOf(CrashLogger.readLastCrash(context)) }
     var apiKeyDraft by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
     var showKey by remember { mutableStateOf(false) }
     var testStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
@@ -245,6 +253,50 @@ fun SettingsScreen(
                         colors = RadioButtonDefaults.colors(selectedColor = VoxColors.Cyan)
                     )
                     Text("$name ($tag)", style = MaterialTheme.typography.bodySmall, color = VoxColors.TextPrimary)
+                }
+            }
+        }
+
+        // Diagnostics / Crash Log Card (helps pinpoint any OEM-specific issue without adb)
+        SectionCard(title = "Diagnostics / Crash Log") {
+            val currentLog = crashLog
+            if (currentLog.isNullOrBlank()) {
+                Text(
+                    "No crashes recorded. VoxPilot v1.1.0 is healthy.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VoxColors.Emerald
+                )
+            } else {
+                Text(
+                    text = currentLog.take(700),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VoxColors.Rose
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("VoxPilot Crash Log", currentLog))
+                            Toast.makeText(context, "Crash log copied", Toast.LENGTH_SHORT).show()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = VoxColors.Cyan),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Copy Log", color = VoxColors.Obsidian, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            CrashLogger.clear(context)
+                            crashLog = null
+                        },
+                        border = BorderStroke(1.dp, VoxColors.Hairline),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Clear", color = VoxColors.TextPrimary)
+                    }
                 }
             }
         }

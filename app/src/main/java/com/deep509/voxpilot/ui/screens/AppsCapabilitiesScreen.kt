@@ -43,10 +43,11 @@ import com.deep509.voxpilot.core.InstalledApp
 import com.deep509.voxpilot.ui.theme.VoxColors
 
 private val COMMAND_EXAMPLES = listOf(
+    "Inside ANY App (YouTube, etc.)" to listOf("Select the first video", "Select the second option", "Tap Subscribe", "Skip ad", "Search for Kotlin tutorials", "Read screen"),
     "Device" to listOf("Turn on flashlight", "Volume 70%", "Brightness 50%", "Turn on do not disturb", "Battery level", "Take a screenshot"),
     "Navigation" to listOf("Go home", "Go back", "Scroll down", "Open notifications", "Quick settings", "Recent apps"),
     "Calls & Messaging" to listOf("Call Mom", "WhatsApp Rahul saying I am on the way", "Text Alex saying call me later"),
-    "Apps & AI Multi-Step" to listOf("Open Instagram", "Play relaxing music on YouTube", "Set alarm for 7:30 am", "Set timer for 10 minutes", "Open YouTube and search for Kotlin tutorials")
+    "Apps & AI Multi-Step" to listOf("Open Instagram", "Play relaxing music on YouTube", "Set alarm for 7:30 am", "Set timer for 10 minutes", "Open YouTube and then search for Kotlin tutorials")
 )
 
 @Composable

@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.os.Build
 import com.deep509.voxpilot.core.AgentOrchestrator
 import com.deep509.voxpilot.core.AppCatalog
+import com.deep509.voxpilot.core.CrashLogger
 import com.deep509.voxpilot.core.DeviceController
 import com.deep509.voxpilot.core.GeminiClient
 import com.deep509.voxpilot.core.PreferencesStore
@@ -32,7 +33,8 @@ class VoxPilotApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannels()
+        CrashLogger.install(this)
+        runCatching { createNotificationChannels() }
 
         preferencesStore = PreferencesStore(this)
         appCatalog = AppCatalog(this)
@@ -50,7 +52,7 @@ class VoxPilotApp : Application() {
 
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
+            val nm = getSystemService(NotificationManager::class.java) ?: return
             val channel = NotificationChannel(
                 BUBBLE_CHANNEL_ID,
                 getString(R.string.bubble_channel_name),
